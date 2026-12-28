@@ -35,6 +35,28 @@ describe('Admin Endpoints', () => {
       expect(res.body.success).toBe(true);
       expect(Array.isArray(res.body.orders)).toBe(true);
     });
+
+    it('should return orders across all dates when all=true and filter by custom date range', async () => {
+      const { MOCK_ORDERS } = require('../../server');
+      MOCK_ORDERS.push(
+        { orderId: 'O-RANGE-1', phone: '9888811111', name: 'Range A', date: '01/11/2026', grandTotal: 140, status: 'ACTIVE' },
+        { orderId: 'O-RANGE-2', phone: '9888811111', name: 'Range A', date: '15/11/2026', grandTotal: 180, status: 'ACTIVE' },
+        { orderId: 'O-RANGE-3', phone: '9888811111', name: 'Range A', date: '05/12/2026', grandTotal: 220, status: 'ACTIVE' }
+      );
+
+      const allRes = await request(app).get('/api/admin/orders?all=true').set('x-admin-password', 'changeme');
+      expect(allRes.statusCode).toEqual(200);
+      expect(allRes.body.orders.some(o => o.orderId === 'O-RANGE-1')).toBe(true);
+      expect(allRes.body.orders.some(o => o.orderId === 'O-RANGE-3')).toBe(true);
+
+      const rangeRes = await request(app)
+        .get('/api/admin/orders?fromDate=10/11/2026&toDate=30/11/2026')
+        .set('x-admin-password', 'changeme');
+      expect(rangeRes.statusCode).toEqual(200);
+      expect(rangeRes.body.orders.some(o => o.orderId === 'O-RANGE-2')).toBe(true);
+      expect(rangeRes.body.orders.some(o => o.orderId === 'O-RANGE-1')).toBe(false);
+      expect(rangeRes.body.orders.some(o => o.orderId === 'O-RANGE-3')).toBe(false);
+    });
   });
 
   describe('PUT /api/admin/orders/delivery/batch', () => {
@@ -706,6 +728,231 @@ describe('Admin Endpoints', () => {
         .set('x-admin-password', 'changeme');
       expect(billingRes.statusCode).toEqual(200);
       expect(billingRes.body.orders.some(o => o.orderId === res.body.orderId)).toBe(true);
+    });
+  });
+
+  describe('Bulk Food Quotations (/api/admin/bulk-quotations)', () => {
+    let createdQuoteId;
+
+    it('should create a bulk food quotation with persons * ratePerPerson total', async () => {
+      const res = await request(app)
+        .post('/api/admin/bulk-quotations')
+        .set('x-admin-password', 'changeme')
+        .send({
+          date: '25/12/2026',
+          customer: { name: 'Mehta Event', phone: '9820123456', address: 'Borivali West' },
+          items: ['Paneer Butter Masala', 'Dal Makhani', 'Butter Naan', 'Gulab Jamun'],
+          persons: 50,
+          ratePerPerson: 350,
+          notes: 'Jain food without onion/garlic'
+        });
+      expect(res.statusCode).toEqual(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.quotation.grandTotal).toBe(17500);
+      expect(res.body.quotation.status).toBe('QUOTED');
+      createdQuoteId = res.body.quoteId;
+    });
+
+    it('should list quotations in descending date order', async () => {
+      await request(app)
+        .post('/api/admin/bulk-quotations')
+        .set('x-admin-password', 'changeme')
+        .send({
+          date: '20/12/2026',
+          customer: { name: 'Older Event', phone: '9820123457', address: 'Kandivali' },
+          items: ['Undhiyu', 'Puri'],
+          persons: 20,
+          ratePerPerson: 250
+        });
+
+      const res = await request(app)
+        .get('/api/admin/bulk-quotations')
+        .set('x-admin-password', 'changeme');
+      expect(res.statusCode).toEqual(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.quotations.length).toBeGreaterThanOrEqual(2);
+      expect(res.body.quotations[0].date).toBe('25/12/2026');
+    });
+
+    it('should edit an unconverted quotation', async () => {
+      const res = await request(app)
+        .put(`/api/admin/bulk-quotations/${createdQuoteId}`)
+        .set('x-admin-password', 'changeme')
+        .send({
+          date: '25/12/2026',
+          customer: { name: 'Mehta Event', phone: '9820123456', address: 'Borivali West' },
+          items: ['Paneer Butter Masala', 'Dal Makhani', 'Butter Naan', 'Jeera Rice', 'Gulab Jamun'],
+          persons: 60,
+          ratePerPerson: 350
+        });
+      expect(res.statusCode).toEqual(200);
+      expect(res.body.quotation.grandTotal).toBe(21000);
+      expect(res.body.quotation.items.length).toBe(5);
+    });
+
+    it('should convert a quotation into an active Bulk Food billing & orders entry and block double conversion', async () => {
+      const convRes = await request(app)
+        .post(`/api/admin/bulk-quotations/${createdQuoteId}/convert`)
+        .set('x-admin-password', 'changeme')
+        .send({});
+      expect(convRes.statusCode).toEqual(200);
+      expect(convRes.body.success).toBe(true);
+      expect(convRes.body.order.grandTotal).toBe(21000);
+      expect(convRes.body.order.isBulk).toBe(true);
+      expect(convRes.body.order.persons).toBe(60);
+      expect(convRes.body.order.ratePerPerson).toBe(350);
+      expect(convRes.body.quotation.status).toBe('CONVERTED');
+
+      // Appears in Orders / Billing
+      const ordersRes = await request(app)
+        .get('/api/admin/orders?date=25/12/2026')
+        .set('x-admin-password', 'changeme');
+      expect(ordersRes.body.orders.some(o => o.orderId === convRes.body.orderId)).toBe(true);
+
+      // Double conversion should fail
+      const dupConv = await request(app)
+        .post(`/api/admin/bulk-quotations/${createdQuoteId}/convert`)
+        .set('x-admin-password', 'changeme')
+        .send({});
+      expect(dupConv.statusCode).toEqual(400);
+    });
+
+    it('should delete an unconverted quotation', async () => {
+      const createRes = await request(app)
+        .post('/api/admin/bulk-quotations')
+        .set('x-admin-password', 'changeme')
+        .send({
+          date: '28/12/2026',
+          customer: { name: 'Temp Quote', phone: '9820123458' },
+          items: ['Thepla'],
+          persons: 10,
+          ratePerPerson: 150
+        });
+      const delRes = await request(app)
+        .delete(`/api/admin/bulk-quotations/${createRes.body.quoteId}`)
+        .set('x-admin-password', 'changeme');
+      expect(delRes.statusCode).toEqual(200);
+      expect(delRes.body.success).toBe(true);
+    });
+  });
+
+  describe('Menu History (/api/admin/menu/history)', () => {
+    it('should record daily menu history with prices, upsert same date, and exclude entries older than 365 days', async () => {
+      const { MOCK_MENU_HISTORY } = require('../../server');
+      // Seed an entry older than 365 days
+      MOCK_MENU_HISTORY.push({
+        date: '01/01/2020',
+        dateKey: '2020-01-01',
+        lunch: { sabji: 'Old Sabji', items: [] },
+        choviar: { items: [] }
+      });
+
+      const payload = {
+        targetDate: '18/12/2026',
+        items: [
+          { name: 'Mini Lunch', price: 140, category: 'Lunch', available: true },
+          { name: 'Full Lunch', price: 220, category: 'Lunch', available: true },
+          { name: 'Uttapam', price: 18, qty: 6, category: 'Choviar', available: true }
+        ],
+        metadata: {
+          liveMenuDate: '18/12/2026',
+          breadType: 'Roti',
+          sabji: 'Bhindi Masala',
+          dal: 'Gujarati Dal',
+          rice: 'Jeera Rice'
+        }
+      };
+
+      const saveRes1 = await request(app)
+        .put('/api/admin/menu')
+        .set('x-admin-password', 'changeme')
+        .send(payload);
+      expect(saveRes1.statusCode).toEqual(200);
+
+      // Re-save same date with updated price to confirm upsert (no duplicate)
+      payload.items[0].price = 150;
+      const saveRes2 = await request(app)
+        .put('/api/admin/menu')
+        .set('x-admin-password', 'changeme')
+        .send(payload);
+      expect(saveRes2.statusCode).toEqual(200);
+
+      const histRes = await request(app)
+        .get('/api/admin/menu/history')
+        .set('x-admin-password', 'changeme');
+      expect(histRes.statusCode).toEqual(200);
+      expect(histRes.body.success).toBe(true);
+
+      const matchesForDate = histRes.body.history.filter(h => h.dateKey === '2026-12-18');
+      expect(matchesForDate.length).toBe(1);
+      expect(matchesForDate[0].lunch.sabji).toBe('Bhindi Masala');
+      expect(matchesForDate[0].lunch.items[0].price).toBe(150);
+      expect(matchesForDate[0].choviar.items[0].name).toBe('Uttapam');
+      expect(matchesForDate[0].choviar.items[0].qty).toBe(6);
+
+      // Old entry (> 365 days) must be excluded/pruned
+      expect(histRes.body.history.some(h => h.dateKey === '2020-01-01')).toBe(false);
+    });
+  });
+
+  describe('Choviar Combo Cards (Pricing & Kitchen)', () => {
+    it('computeServerPrice should prefer saved Choviar / Family Choviar card prices and fall back to base item sum', () => {
+      const { computeServerPrice } = require('../../server');
+      const baseOnlyMenu = [
+        { name: 'Uttapam', price: 20, qty: 4, category: 'Choviar', available: true },
+        { name: 'Sambhar', price: 40, qty: 1, category: 'Choviar', available: true }
+      ];
+      // Exact base sum = 4*20 + 1*40 = 120; Family = 180
+      expect(computeServerPrice({ name: 'Choviar', category: 'Choviar' }, baseOnlyMenu, {})).toEqual({ price: 120, category: 'Choviar' });
+      expect(computeServerPrice({ name: 'Family Choviar', category: 'Choviar' }, baseOnlyMenu, {})).toEqual({ price: 180, category: 'Choviar' });
+
+      // With admin-overridden Choviar / Family Choviar combo cards saved in menu
+      const menuWithComboCards = [
+        ...baseOnlyMenu,
+        { name: 'Choviar', description: '4 Uttapam, Sambhar, Chutney', price: 135, category: 'Choviar', available: true },
+        { name: 'Family Choviar', description: '6 Uttapam, 1.5 Sambhar, Chutney', price: 195, category: 'Choviar', available: true }
+      ];
+      expect(computeServerPrice({ name: 'Choviar', category: 'Choviar' }, menuWithComboCards, {})).toEqual({ price: 135, category: 'Choviar' });
+      expect(computeServerPrice({ name: 'Family Choviar', category: 'Choviar' }, menuWithComboCards, {})).toEqual({ price: 195, category: 'Choviar' });
+    });
+
+    it('GET /api/admin/kitchen should exclude saved Choviar combo cards from choviarGrandTotals', async () => {
+      const { MOCK_ORDERS } = require('../../server');
+      await request(app)
+        .put('/api/admin/menu')
+        .set('x-admin-password', 'changeme')
+        .send({
+          targetDate: '29/12/2026',
+          items: [
+            { name: 'Mini Lunch', price: 140, category: 'Lunch', available: true },
+            { name: 'Ragda', price: 60, qty: 1, category: 'Choviar', available: true },
+            { name: 'Kelawada', price: 20, qty: 4, category: 'Choviar', available: true },
+            { name: 'Choviar', description: 'Ragda (1), Kelawada (4)', price: 145, category: 'Choviar', available: true },
+            { name: 'Family Choviar', description: '1.5 Ragda, 6 Kelawada', price: 215, category: 'Choviar', available: true }
+          ],
+          metadata: { liveMenuDate: '29/12/2026' }
+        });
+
+      MOCK_ORDERS.push({
+        orderId: 'O-CHOVIAR-COMBO-1',
+        phone: '9820111222',
+        name: 'Choviar Tester',
+        date: '29/12/2026',
+        mealType: 'Choviar',
+        items: [{ name: 'Choviar', quantity: 1, price: 145, category: 'Choviar' }],
+        grandTotal: 145,
+        status: 'ACTIVE'
+      });
+
+      const kitchenRes = await request(app)
+        .get('/api/admin/kitchen?date=29/12/2026')
+        .set('x-admin-password', 'changeme');
+      expect(kitchenRes.statusCode).toEqual(200);
+      const totals = kitchenRes.body.choviarGrandTotals || {};
+      expect(totals['Ragda']).toBe(1);
+      expect(totals['Kelawada']).toBe(4);
+      expect(totals['Choviar']).toBeUndefined();
+      expect(totals['Family Choviar']).toBeUndefined();
     });
   });
 });

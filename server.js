@@ -108,6 +108,8 @@ let MOCK_METADATA = {
 };
 
 let MOCK_ORDERS    = [];
+let MOCK_BULK_QUOTATIONS = [];
+let MOCK_MENU_HISTORY = [];
 let MOCK_CUSTOMERS = [
   {
     name: 'Keyur Shah',
@@ -178,6 +180,10 @@ function computeServerPrice(itemObj, menuItems, metadata) {
 
   const isChoviarCombo = itemName === 'Full Choviar' || itemName === 'Choviar' || itemName === 'Choviar Special' || itemName === 'Family Choviar';
   if (isChoviarCombo) {
+    const directItem = (menuItems || []).find(m => m.category === 'Choviar' && m.name && m.name.trim() === itemName && Number(m.price) > 0);
+    if (directItem) {
+      return { price: Number(directItem.price), category: 'Choviar' };
+    }
     const choviarItems = (menuItems || []).filter(m => m.category === 'Choviar' && m.name && m.name.trim() && !['Full Choviar', 'Choviar', 'Choviar Special', 'Family Choviar'].includes(m.name.trim()));
     if (choviarItems.length > 0) {
       const exactPrice = choviarItems.reduce((sum, item) => {
@@ -192,10 +198,6 @@ function computeServerPrice(itemObj, menuItems, metadata) {
         const price = Math.round(exactPrice / 5) * 5;
         return { price, category: 'Choviar' };
       }
-    }
-    const directItem = (menuItems || []).find(m => m.name === itemName);
-    if (directItem && Number(directItem.price) > 0) {
-      return { price: Number(directItem.price), category: 'Choviar' };
     }
     return { price: itemName === 'Family Choviar' ? 225 : 150, category: 'Choviar' };
   }
@@ -1737,14 +1739,33 @@ app.get('/api/admin/orders', adminLimiter, requireAdmin, async (req, res) => {
   res.set('Pragma', 'no-cache');
   res.set('Expires', '0');
 
-  const { date, month } = req.query;
-  // If neither is provided (like the frontend's auth ping), just return empty orders.
-  if (!date && !month) return res.json({ success: true, orders: [] });
+  const { date, month, all, fromDate, toDate } = req.query;
+  const isAll = all === 'true' || all === '1';
+  const hasRange = !!(fromDate || toDate);
+  // If no filter is provided (like the frontend's auth ping), just return empty orders.
+  if (!date && !month && !isAll && !hasRange) return res.json({ success: true, orders: [] });
+
+  const parseDateComp = (dStr) => {
+    if (!dStr) return 0;
+    const parts = String(dStr).split('/');
+    if (parts.length !== 3) return 0;
+    const [d, m, y] = parts.map(Number);
+    if (isNaN(d) || isNaN(m) || isNaN(y)) return 0;
+    return y * 10000 + m * 100 + d;
+  };
+  const fromComp = fromDate ? parseDateComp(fromDate) : 0;
+  const toComp = toDate ? parseDateComp(toDate) : 99999999;
 
   if (USE_MOCK) {
     let filtered = MOCK_ORDERS;
     if (date) filtered = filtered.filter(o => o.date === date);
     if (month) filtered = filtered.filter(o => o.date && o.date.substring(3) === month);
+    if (hasRange) {
+      filtered = filtered.filter(o => {
+        const c = parseDateComp(o.date);
+        return c >= fromComp && c <= toComp;
+      });
+    }
     return res.json({ success: true, orders: filtered });
   }
 
@@ -1752,11 +1773,8 @@ app.get('/api/admin/orders', adminLimiter, requireAdmin, async (req, res) => {
     let snapshot;
     if (date) {
       snapshot = await db.collection('orders').where('date', '==', date).get();
-    } else if (month) {
-      // Month format is MM/YYYY from frontend
-      // Orders store date as DD/MM/YYYY
-      // We can query by simply fetching all and filtering, or prefix matching if we change schema.
-      // For now, if someone wants a month view, we'll fetch all and filter in memory to keep it simple.
+    } else {
+      // Month, date range, or all-time billing query
       snapshot = await db.collection('orders').get();
     }
     let orders = snapshot.docs.map(doc => {
@@ -1774,6 +1792,12 @@ app.get('/api/admin/orders', adminLimiter, requireAdmin, async (req, res) => {
     
     if (month) {
       orders = orders.filter(o => o.date && o.date.substring(3) === month);
+    }
+    if (hasRange) {
+      orders = orders.filter(o => {
+        const c = parseDateComp(o.date);
+        return c >= fromComp && c <= toComp;
+      });
     }
     orders.sort((a, b) => {
       // Primary sort by deliveryPerson
@@ -2071,6 +2095,120 @@ app.put('/api/admin/orders/:orderId', adminLimiter, requireAdmin, express.json()
   }
 });
 
+const MENU_HISTORY_RETENTION_DAYS = 365;
+
+function toMenuHistoryDateKey(dStr) {
+  if (!dStr) return '';
+  const str = String(dStr).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const parts = str.split('/');
+  if (parts.length !== 3) return '';
+  const [d, m, y] = parts;
+  if (!d || !m || !y || y.length !== 4) return '';
+  return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+}
+
+function getMenuHistoryCutoffKey() {
+  const d = new Date();
+  d.setDate(d.getDate() - MENU_HISTORY_RETENTION_DAYS);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function buildMenuHistorySnapshot(targetDate, menuItems, meta) {
+  const dateKey = toMenuHistoryDateKey(targetDate);
+  if (!dateKey) return null;
+  const m = meta || {};
+  const list = Array.isArray(menuItems) ? menuItems : [];
+
+  const lunchItems = list
+    .filter(i => (i.category || 'Lunch') === 'Lunch' && String(i.name || '').trim())
+    .map(i => ({
+      name: String(i.name).trim(),
+      description: String(i.description || '').trim(),
+      price: parseFloat(i.price) || 0,
+      available: i.available !== false,
+      category: 'Lunch'
+    }));
+
+  const choviarItems = list
+    .filter(i => i.category === 'Choviar' && String(i.name || '').trim())
+    .map(i => {
+      const obj = {
+        name: String(i.name).trim(),
+        description: String(i.description || '').trim(),
+        price: parseFloat(i.price) || 0,
+        available: i.available !== false,
+        category: 'Choviar'
+      };
+      if (i.qty && parseInt(i.qty, 10) > 0) obj.qty = parseInt(i.qty, 10);
+      return obj;
+    });
+
+  return {
+    date: String(targetDate).trim(),
+    dateKey,
+    updatedAt: new Date().toISOString(),
+    lunch: {
+      breadType: m.breadType || 'Roti',
+      sabji: String(m.sabji || '').trim(),
+      sabjiPrice: m.sabjiPrice !== undefined ? String(m.sabjiPrice) : '',
+      dal: String(m.dal || '').trim(),
+      rice: String(m.rice || '').trim(),
+      farsan: String(m.farsan || '').trim(),
+      farsanPrice: m.farsanPrice !== undefined ? String(m.farsanPrice) : '',
+      farsanAvailable: m.farsanAvailable || 'No',
+      sweet: String(m.sweet || '').trim(),
+      sweetPrice: m.sweetPrice !== undefined ? String(m.sweetPrice) : '',
+      sweetAvailable: m.sweetAvailable || 'No',
+      namkeenAvailable: m.namkeenAvailable || 'No',
+      saladAvailable: m.saladAvailable || 'No',
+      lunchClosed: m.lunchClosed || 'No',
+      rotiPrice: m.rotiPrice !== undefined ? String(m.rotiPrice) : '8',
+      parathaPrice: m.parathaPrice !== undefined ? String(m.parathaPrice) : '12',
+      puriPrice: m.puriPrice !== undefined ? String(m.puriPrice) : '5',
+      theplaPrice: m.theplaPrice !== undefined ? String(m.theplaPrice) : '12',
+      sabjiHalfPrice: m.sabjiHalfPrice !== undefined ? String(m.sabjiHalfPrice) : '25',
+      sabjiFullPrice: m.sabjiFullPrice !== undefined ? String(m.sabjiFullPrice) : '50',
+      dalHalfPrice: m.dalHalfPrice !== undefined ? String(m.dalHalfPrice) : '25',
+      dalFullPrice: m.dalFullPrice !== undefined ? String(m.dalFullPrice) : '50',
+      riceHalfPrice: m.riceHalfPrice !== undefined ? String(m.riceHalfPrice) : '15',
+      riceFullPrice: m.riceFullPrice !== undefined ? String(m.riceFullPrice) : '30',
+      items: lunchItems
+    },
+    choviar: {
+      choviarClosed: m.choviarClosed || 'No',
+      items: choviarItems
+    }
+  };
+}
+
+app.get('/api/admin/menu/history', adminLimiter, requireAdmin, async (req, res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
+
+  const cutoffKey = getMenuHistoryCutoffKey();
+
+  if (USE_MOCK) {
+    const filtered = MOCK_MENU_HISTORY
+      .filter(h => h.dateKey && h.dateKey >= cutoffKey)
+      .sort((a, b) => String(b.dateKey).localeCompare(String(a.dateKey)));
+    return res.json({ success: true, history: filtered });
+  }
+
+  try {
+    const snap = await db.collection('menuHistory').get();
+    const list = snap.docs
+      .map(doc => ({ ...doc.data(), dateKey: doc.data().dateKey || doc.id }))
+      .filter(h => h.dateKey && h.dateKey >= cutoffKey)
+      .sort((a, b) => String(b.dateKey).localeCompare(String(a.dateKey)));
+    res.json({ success: true, history: list });
+  } catch (err) {
+    console.error('Error fetching menu history:', err.message);
+    res.status(500).json({ error: 'Failed to fetch menu history.' });
+  }
+});
+
 app.put('/api/admin/menu', adminLimiter, requireAdmin, async (req, res) => {
   const { items, metadata } = req.body;
   if (!Array.isArray(items) || items.length === 0) {
@@ -2099,6 +2237,18 @@ app.put('/api/admin/menu', adminLimiter, requireAdmin, async (req, res) => {
     const tomorrowDateStr = `${String(istTime.getDate()).padStart(2, '0')}/${String(istTime.getMonth() + 1).padStart(2, '0')}/${istTime.getFullYear()}`;
 
     const targetDate = req.body.targetDate || (metadata && metadata.liveMenuDate) || effectiveMetadata.liveMenuDate || tomorrowDateStr;
+    const snapshot = buildMenuHistorySnapshot(targetDate, MOCK_MENU, effectiveMetadata);
+    if (snapshot) {
+      const cutoffKey = getMenuHistoryCutoffKey();
+      const idx = MOCK_MENU_HISTORY.findIndex(h => h.dateKey === snapshot.dateKey);
+      if (idx >= 0) MOCK_MENU_HISTORY[idx] = snapshot;
+      else MOCK_MENU_HISTORY.push(snapshot);
+      // Prune entries older than 365 days
+      for (let i = MOCK_MENU_HISTORY.length - 1; i >= 0; i--) {
+        if (MOCK_MENU_HISTORY[i].dateKey < cutoffKey) MOCK_MENU_HISTORY.splice(i, 1);
+      }
+    }
+
     const syncRes = await syncRecurringOrdersForDate(targetDate, MOCK_MENU, effectiveMetadata);
     const updatedCount = typeof syncRes === 'object' ? syncRes.updatedCount : syncRes;
     const cancelledCount = typeof syncRes === 'object' ? syncRes.cancelledCount : 0;
@@ -2153,11 +2303,30 @@ app.put('/api/admin/menu', adminLimiter, requireAdmin, async (req, res) => {
     const tomorrowDateStr = `${String(istTime.getDate()).padStart(2, '0')}/${String(istTime.getMonth() + 1).padStart(2, '0')}/${istTime.getFullYear()}`;
 
     const targetDate = req.body.targetDate || (metadata && metadata.liveMenuDate) || effectiveMetadata.liveMenuDate || tomorrowDateStr;
+    const historySnapshot = buildMenuHistorySnapshot(targetDate, validMenuItems, effectiveMetadata);
+    if (historySnapshot) {
+      batch.set(db.collection('menuHistory').doc(historySnapshot.dateKey), historySnapshot);
+    }
+
     const syncRes = await syncRecurringOrdersForDate(targetDate, validMenuItems, effectiveMetadata, batch);
     const updatedRecurringCount = typeof syncRes === 'object' ? syncRes.updatedCount : syncRes;
     const cancelledRecurringCount = typeof syncRes === 'object' ? syncRes.cancelledCount : 0;
 
     await batch.commit();
+
+    // Non-blocking retention cleanup: prune menuHistory docs older than 365 days
+    try {
+      const cutoffKey = getMenuHistoryCutoffKey();
+      const oldSnap = await db.collection('menuHistory').where('dateKey', '<', cutoffKey).get();
+      if (oldSnap && !oldSnap.empty) {
+        const pruneBatch = db.batch();
+        oldSnap.docs.forEach(d => pruneBatch.delete(d.ref));
+        await pruneBatch.commit();
+      }
+    } catch (pruneErr) {
+      console.warn('Menu history retention prune warning:', pruneErr.message);
+    }
+
     res.json({ success: true, updatedRecurringCount, cancelledRecurringCount });
   } catch (err) {
     console.error('Error saving menu:', err.message);
@@ -2392,7 +2561,19 @@ app.put('/api/admin/customers/:phone', adminLimiter, requireAdmin, express.json(
 
 // POST /api/admin/orders/bulk - Log a bulk food order (up to 20 rows)
 app.post('/api/admin/orders/bulk', adminLimiter, requireAdmin, express.json(), async (req, res) => {
-  const { customer, date, items, time = '12:00', paymentReceived = false, paymentMethod = 'Cash', notes = '' } = req.body;
+  const {
+    customer,
+    date,
+    items,
+    time = '12:00',
+    paymentReceived,
+    paymentStatus,
+    paymentMethod,
+    paymentMode,
+    notes = ''
+  } = req.body;
+  const resolvedPaymentReceived = paymentReceived === true || paymentStatus === 'Paid';
+  const resolvedPaymentMethod = paymentMethod || paymentMode || 'Cash';
 
   if (!customer || !customer.name || !customer.phone) {
     return res.status(400).json({ error: 'Customer name and mobile number are required.' });
@@ -2413,7 +2594,7 @@ app.post('/api/admin/orders/bulk', adminLimiter, requireAdmin, express.json(), a
   const validatedItems = [];
   for (let idx = 0; idx < items.length; idx++) {
     const it = items[idx];
-    const name = (it.name || '').trim();
+    const name = (it.name || it.item || '').trim();
     const qty = parseInt(it.quantity, 10);
     const price = parseFloat(it.price);
 
@@ -2466,9 +2647,9 @@ app.post('/api/admin/orders/bulk', adminLimiter, requireAdmin, express.json(), a
     grandTotal,
     deliveryPerson: '',
     routeOrder: 9999,
-    paymentReceived: !!paymentReceived,
-    paymentMethod: paymentMethod || 'Cash',
-    amountReceived: paymentReceived ? grandTotal : '',
+    paymentReceived: resolvedPaymentReceived,
+    paymentMethod: resolvedPaymentMethod,
+    amountReceived: resolvedPaymentReceived ? grandTotal : '',
     status: 'ACTIVE',
     category: 'Bulk Food',
     isBulk: true,
@@ -2509,6 +2690,362 @@ app.post('/api/admin/orders/bulk', adminLimiter, requireAdmin, express.json(), a
   } catch (err) {
     console.error('Error logging bulk order:', err.message);
     res.status(500).json({ error: 'Failed to log bulk order.' });
+  }
+});
+
+// ─── Bulk Food Quotations (Inquiry -> Quote PDF -> Convert to Billing) ───────
+const parseQuoteDateComp = (dStr) => {
+  if (!dStr) return 0;
+  const parts = String(dStr).split('/');
+  if (parts.length !== 3) return 0;
+  const [d, m, y] = parts.map(Number);
+  if (isNaN(d) || isNaN(m) || isNaN(y)) return 0;
+  return y * 10000 + m * 100 + d;
+};
+
+const normalizeBulkQuoteItems = (items) => {
+  if (!Array.isArray(items)) return [];
+  return items
+    .map(it => (typeof it === 'string' ? it : (it?.name || it?.item || '')).trim())
+    .filter(Boolean);
+};
+
+// GET /api/admin/bulk-quotations - List all bulk food quotations sorted by date desc
+app.get('/api/admin/bulk-quotations', adminLimiter, requireAdmin, async (req, res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
+
+  const sortQuotes = (list) => [...list].sort((a, b) => {
+    const dc = parseQuoteDateComp(b.date) - parseQuoteDateComp(a.date);
+    if (dc !== 0) return dc;
+    const tA = a.createdAtMs || 0;
+    const tB = b.createdAtMs || 0;
+    return tB - tA;
+  });
+
+  if (USE_MOCK) {
+    return res.json({ success: true, quotations: sortQuotes(MOCK_BULK_QUOTATIONS) });
+  }
+
+  try {
+    const snap = await db.collection('bulkQuotations').get();
+    const list = snap.docs.map(doc => {
+      const data = doc.data();
+      let createdAtMs = data.createdAtMs || 0;
+      if (data.createdAt && data.createdAt.toDate) {
+        createdAtMs = data.createdAt.toDate().getTime();
+      }
+      return { ...data, quoteId: data.quoteId || doc.id, createdAtMs };
+    });
+    res.json({ success: true, quotations: sortQuotes(list) });
+  } catch (err) {
+    console.error('Error fetching bulk quotations:', err.message);
+    res.status(500).json({ error: 'Failed to fetch bulk quotations.' });
+  }
+});
+
+// POST /api/admin/bulk-quotations - Create a new bulk food quotation
+app.post('/api/admin/bulk-quotations', adminLimiter, requireAdmin, express.json(), async (req, res) => {
+  const { customer, date, items, persons, ratePerPerson, notes = '' } = req.body;
+
+  if (!customer || !customer.name || !customer.phone) {
+    return res.status(400).json({ error: 'Customer name and mobile number are required.' });
+  }
+  const cleanPhone = String(customer.phone).trim();
+  if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+    return res.status(400).json({ error: 'Valid 10-digit mobile number starting 6-9 is required.' });
+  }
+  if (!date || !/^\d{2}\/\d{2}\/\d{4}$/.test(String(date).trim())) {
+    return res.status(400).json({ error: 'Event / delivery date is required in DD/MM/YYYY format.' });
+  }
+  const cleanItems = normalizeBulkQuoteItems(items);
+  if (cleanItems.length === 0) {
+    return res.status(400).json({ error: 'At least one menu item is required.' });
+  }
+  if (cleanItems.length > 20) {
+    return res.status(400).json({ error: 'Maximum 20 items allowed per quotation.' });
+  }
+  const parsedPersons = parseInt(persons, 10);
+  const parsedRate = parseFloat(ratePerPerson);
+  if (isNaN(parsedPersons) || parsedPersons < 1) {
+    return res.status(400).json({ error: 'Number of persons must be at least 1.' });
+  }
+  if (isNaN(parsedRate) || parsedRate < 0) {
+    return res.status(400).json({ error: 'Per-person rate must be a valid amount (>= 0).' });
+  }
+
+  const grandTotal = Math.round(parsedPersons * parsedRate);
+  const quoteId = `Q-${uuidv4().slice(0, 6).toUpperCase()}`;
+  const formattedAddress = customer.address || [
+    [customer.wingFlat, customer.building, customer.street].filter(Boolean).join(', '),
+    customer.locality,
+    customer.pincode ? `– ${customer.pincode}` : ''
+  ].filter(Boolean).join(', ');
+
+  const nowIso = new Date().toISOString();
+  const quoteRecord = {
+    quoteId,
+    date: String(date).trim(),
+    customer: {
+      name: String(customer.name).trim(),
+      phone: cleanPhone,
+      wingFlat: customer.wingFlat || '',
+      building: customer.building || '',
+      street: customer.street || '',
+      landmark: customer.landmark || '',
+      locality: customer.locality || '',
+      pincode: customer.pincode || '',
+      address: formattedAddress
+    },
+    items: cleanItems,
+    persons: parsedPersons,
+    ratePerPerson: parsedRate,
+    grandTotal,
+    notes: String(notes || '').trim(),
+    status: 'QUOTED',
+    convertedOrderId: null,
+    convertedAt: null,
+    createdAtMs: Date.now(),
+    createdAt: USE_MOCK ? nowIso : FieldValue.serverTimestamp(),
+    updatedAt: nowIso
+  };
+
+  const customerRecord = {
+    name: String(customer.name).trim(),
+    phone: cleanPhone,
+    wingFlat: customer.wingFlat || '',
+    building: customer.building || '',
+    street: customer.street || '',
+    locality: customer.locality || '',
+    pincode: customer.pincode || '',
+    address: formattedAddress,
+    updatedAt: nowIso
+  };
+
+  if (USE_MOCK) {
+    MOCK_BULK_QUOTATIONS.push(quoteRecord);
+    const cIdx = MOCK_CUSTOMERS.findIndex(c => c.phone === cleanPhone);
+    if (cIdx >= 0) Object.assign(MOCK_CUSTOMERS[cIdx], customerRecord);
+    else MOCK_CUSTOMERS.push(customerRecord);
+    return res.json({ success: true, quoteId, quotation: quoteRecord });
+  }
+
+  try {
+    const batch = db.batch();
+    batch.set(db.collection('bulkQuotations').doc(quoteId), quoteRecord);
+    batch.set(db.collection('customers').doc(cleanPhone), customerRecord, { merge: true });
+    await batch.commit();
+    res.json({ success: true, quoteId, quotation: quoteRecord });
+  } catch (err) {
+    console.error('Error creating bulk quotation:', err.message);
+    res.status(500).json({ error: 'Failed to create bulk quotation.' });
+  }
+});
+
+// PUT /api/admin/bulk-quotations/:quoteId - Edit an unconverted bulk quotation
+app.put('/api/admin/bulk-quotations/:quoteId', adminLimiter, requireAdmin, express.json(), async (req, res) => {
+  const { quoteId } = req.params;
+  const { customer, date, items, persons, ratePerPerson, notes } = req.body;
+
+  if (!customer || !customer.name || !customer.phone) {
+    return res.status(400).json({ error: 'Customer name and mobile number are required.' });
+  }
+  const cleanPhone = String(customer.phone).trim();
+  if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+    return res.status(400).json({ error: 'Valid 10-digit mobile number starting 6-9 is required.' });
+  }
+  if (!date || !/^\d{2}\/\d{2}\/\d{4}$/.test(String(date).trim())) {
+    return res.status(400).json({ error: 'Event / delivery date is required in DD/MM/YYYY format.' });
+  }
+  const cleanItems = normalizeBulkQuoteItems(items);
+  if (cleanItems.length === 0) {
+    return res.status(400).json({ error: 'At least one menu item is required.' });
+  }
+  if (cleanItems.length > 20) {
+    return res.status(400).json({ error: 'Maximum 20 items allowed per quotation.' });
+  }
+  const parsedPersons = parseInt(persons, 10);
+  const parsedRate = parseFloat(ratePerPerson);
+  if (isNaN(parsedPersons) || parsedPersons < 1) {
+    return res.status(400).json({ error: 'Number of persons must be at least 1.' });
+  }
+  if (isNaN(parsedRate) || parsedRate < 0) {
+    return res.status(400).json({ error: 'Per-person rate must be a valid amount (>= 0).' });
+  }
+
+  const grandTotal = Math.round(parsedPersons * parsedRate);
+  const formattedAddress = customer.address || [
+    [customer.wingFlat, customer.building, customer.street].filter(Boolean).join(', '),
+    customer.locality,
+    customer.pincode ? `– ${customer.pincode}` : ''
+  ].filter(Boolean).join(', ');
+
+  const updateFields = {
+    date: String(date).trim(),
+    customer: {
+      name: String(customer.name).trim(),
+      phone: cleanPhone,
+      wingFlat: customer.wingFlat || '',
+      building: customer.building || '',
+      street: customer.street || '',
+      landmark: customer.landmark || '',
+      locality: customer.locality || '',
+      pincode: customer.pincode || '',
+      address: formattedAddress
+    },
+    items: cleanItems,
+    persons: parsedPersons,
+    ratePerPerson: parsedRate,
+    grandTotal,
+    notes: String(notes || '').trim(),
+    updatedAt: new Date().toISOString()
+  };
+
+  if (USE_MOCK) {
+    const existing = MOCK_BULK_QUOTATIONS.find(q => q.quoteId === quoteId);
+    if (!existing) return res.status(404).json({ error: 'Quotation not found.' });
+    if (existing.status === 'CONVERTED') {
+      return res.status(400).json({ error: 'Converted quotations cannot be edited.' });
+    }
+    Object.assign(existing, updateFields);
+    return res.json({ success: true, quotation: existing });
+  }
+
+  try {
+    const ref = db.collection('bulkQuotations').doc(quoteId);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Quotation not found.' });
+    if (snap.data().status === 'CONVERTED') {
+      return res.status(400).json({ error: 'Converted quotations cannot be edited.' });
+    }
+    await ref.update(updateFields);
+    const updated = (await ref.get()).data();
+    res.json({ success: true, quotation: updated });
+  } catch (err) {
+    console.error('Error updating bulk quotation:', err.message);
+    res.status(500).json({ error: 'Failed to update bulk quotation.' });
+  }
+});
+
+// DELETE /api/admin/bulk-quotations/:quoteId - Delete an unconverted quotation
+app.delete('/api/admin/bulk-quotations/:quoteId', adminLimiter, requireAdmin, async (req, res) => {
+  const { quoteId } = req.params;
+
+  if (USE_MOCK) {
+    const idx = MOCK_BULK_QUOTATIONS.findIndex(q => q.quoteId === quoteId);
+    if (idx < 0) return res.status(404).json({ error: 'Quotation not found.' });
+    if (MOCK_BULK_QUOTATIONS[idx].status === 'CONVERTED') {
+      return res.status(400).json({ error: 'Converted quotations cannot be deleted.' });
+    }
+    MOCK_BULK_QUOTATIONS.splice(idx, 1);
+    return res.json({ success: true });
+  }
+
+  try {
+    const ref = db.collection('bulkQuotations').doc(quoteId);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Quotation not found.' });
+    if (snap.data().status === 'CONVERTED') {
+      return res.status(400).json({ error: 'Converted quotations cannot be deleted.' });
+    }
+    await ref.delete();
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Error deleting bulk quotation:', err.message);
+    res.status(500).json({ error: 'Failed to delete bulk quotation.' });
+  }
+});
+
+// POST /api/admin/bulk-quotations/:quoteId/convert - Convert quotation to Billing & Orders
+app.post('/api/admin/bulk-quotations/:quoteId/convert', adminLimiter, requireAdmin, express.json(), async (req, res) => {
+  const { quoteId } = req.params;
+
+  let quote = null;
+  if (USE_MOCK) {
+    quote = MOCK_BULK_QUOTATIONS.find(q => q.quoteId === quoteId);
+  } else {
+    try {
+      const snap = await db.collection('bulkQuotations').doc(quoteId).get();
+      if (snap.exists) quote = snap.data();
+    } catch (err) {
+      console.error('Error reading bulk quotation:', err.message);
+      return res.status(500).json({ error: 'Failed to read quotation.' });
+    }
+  }
+
+  if (!quote) return res.status(404).json({ error: 'Quotation not found.' });
+  if (quote.status === 'CONVERTED') {
+    return res.status(400).json({ error: 'This quotation has already been converted to billing.' });
+  }
+
+  const orderId = `B-${uuidv4().slice(0, 6).toUpperCase()}`;
+  const cust = quote.customer || {};
+  const itemNames = normalizeBulkQuoteItems(quote.items);
+  const persons = Number(quote.persons) || 1;
+  const ratePerPerson = Number(quote.ratePerPerson) || 0;
+  const grandTotal = Number(quote.grandTotal) || Math.round(persons * ratePerPerson);
+  const itemsSummary = `Bulk Food (${persons} persons × ₹${ratePerPerson}): ${itemNames.join(', ')}`;
+  const nowIso = new Date().toISOString();
+
+  const orderRecord = {
+    orderId,
+    quoteId,
+    date: quote.date,
+    time: '12:00',
+    createdAt: USE_MOCK ? nowIso : FieldValue.serverTimestamp(),
+    name: cust.name || '',
+    phone: cust.phone || '',
+    address: cust.address || '',
+    wingFlat: cust.wingFlat || '',
+    building: cust.building || '',
+    street: cust.street || '',
+    locality: cust.locality || '',
+    pincode: cust.pincode || '',
+    items: itemNames.map(name => ({ name, quantity: 1, price: 0, category: 'Bulk Food' })),
+    bulkMenuItems: itemNames,
+    persons,
+    ratePerPerson,
+    itemsSummary,
+    subtotal: grandTotal,
+    surchargeTotal: 0,
+    grandTotal,
+    deliveryPerson: '',
+    routeOrder: 9999,
+    paymentReceived: false,
+    paymentMethod: 'Cash',
+    amountReceived: '',
+    status: 'ACTIVE',
+    category: 'Bulk Food',
+    isBulk: true,
+    notes: quote.notes || ''
+  };
+
+  if (USE_MOCK) {
+    MOCK_ORDERS.push(orderRecord);
+    quote.status = 'CONVERTED';
+    quote.convertedOrderId = orderId;
+    quote.convertedAt = nowIso;
+    quote.updatedAt = nowIso;
+    return res.json({ success: true, orderId, order: orderRecord, quotation: quote });
+  }
+
+  try {
+    const batch = db.batch();
+    batch.set(db.collection('orders').doc(orderId), orderRecord);
+    batch.update(db.collection('bulkQuotations').doc(quoteId), {
+      status: 'CONVERTED',
+      convertedOrderId: orderId,
+      convertedAt: nowIso,
+      updatedAt: nowIso
+    });
+    await batch.commit();
+
+    const updatedQuote = { ...quote, status: 'CONVERTED', convertedOrderId: orderId, convertedAt: nowIso, updatedAt: nowIso };
+    res.json({ success: true, orderId, order: orderRecord, quotation: updatedQuote });
+  } catch (err) {
+    console.error('Error converting bulk quotation:', err.message);
+    res.status(500).json({ error: 'Failed to convert quotation to billing.' });
   }
 });
 
@@ -2900,7 +3437,7 @@ app.get('/api/admin/kitchen', adminLimiter, requireAdmin, async (req, res) => {
 
     if (choviarItems.length > 0) {
       const comp = {};
-      const baseChoviarItems = (menuItems || []).filter(m => m.category === 'Choviar' && m.name !== 'Full Choviar' && m.name !== 'Choviar');
+      const baseChoviarItems = (menuItems || []).filter(m => m.category === 'Choviar' && !isChoviarCombo(m.name));
       
       choviarItems.forEach(item => {
         const n = (item.name || '').trim();
@@ -3174,6 +3711,8 @@ module.exports.syncRecurringOrdersForDate = syncRecurringOrdersForDate;
 if (USE_MOCK) {
   module.exports.MOCK_ORDERS = MOCK_ORDERS;
   module.exports.MOCK_CUSTOMERS = MOCK_CUSTOMERS;
+  module.exports.MOCK_BULK_QUOTATIONS = MOCK_BULK_QUOTATIONS;
+  module.exports.MOCK_MENU_HISTORY = MOCK_MENU_HISTORY;
 }
 
 app.get('/debug-mock', (req,res) => res.json(MOCK_ORDERS));

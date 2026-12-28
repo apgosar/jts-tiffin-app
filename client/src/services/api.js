@@ -27,6 +27,9 @@ export const getAdminOrders = (params, password) =>
 export const updateAdminMenu = (data, password) =>
   API.put('/api/admin/menu', data, adminHeaders(password));
 
+export const getAdminMenuHistory = (password) =>
+  API.get('/api/admin/menu/history', { params: { _t: Date.now() }, ...adminHeaders(password) });
+
 export const getKitchenSummary = (date, password) =>
   API.get('/api/admin/kitchen', { params: { date }, ...adminHeaders(password) });
 
@@ -50,6 +53,21 @@ export const updateAdminCustomer = (phone, data, password) =>
 
 export const createAdminBulkOrder = (data, password) =>
   API.post('/api/admin/orders/bulk', data, adminHeaders(password));
+
+export const getBulkQuotations = (password) =>
+  API.get('/api/admin/bulk-quotations', { params: { _t: Date.now() }, ...adminHeaders(password) });
+
+export const createBulkQuotation = (data, password) =>
+  API.post('/api/admin/bulk-quotations', data, adminHeaders(password));
+
+export const updateBulkQuotation = (quoteId, data, password) =>
+  API.put(`/api/admin/bulk-quotations/${encodeURIComponent(quoteId)}`, data, adminHeaders(password));
+
+export const deleteBulkQuotation = (quoteId, password) =>
+  API.delete(`/api/admin/bulk-quotations/${encodeURIComponent(quoteId)}`, adminHeaders(password));
+
+export const convertBulkQuotation = (quoteId, password) =>
+  API.post(`/api/admin/bulk-quotations/${encodeURIComponent(quoteId)}/convert`, {}, adminHeaders(password));
 
 export const updateAdminOrder = (orderId, data, password) =>
   API.put(`/api/admin/orders/${encodeURIComponent(orderId)}`, data, adminHeaders(password));
