@@ -436,29 +436,62 @@ export default function MenuPage() {
     if (status === 'LUNCH_CLOSED' || metadata.lunchClosed === 'Yes') return { ...m, available: false };
     return m;
   });
-  const baseChoviarMenu = menu.filter(m => m.category === 'Choviar' && !['Full Choviar', 'Choviar', 'Choviar Special', 'Family Choviar'].includes(m.name)).map(m => {
+  const choviarComboNames = ['Full Choviar', 'Choviar', 'Choviar Special', 'Family Choviar'];
+  const baseChoviarMenu = menu.filter(m => m.category === 'Choviar' && !choviarComboNames.includes(m.name)).map(m => {
     if (metadata.choviarClosed === 'Yes') return { ...m, available: false };
     return m;
   });
+  const savedChoviarCard = menu.find(m => m.category === 'Choviar' && ['Choviar', 'Full Choviar', 'Choviar Special'].includes(m.name));
+  const savedFamilyChoviarCard = menu.find(m => m.category === 'Choviar' && m.name === 'Family Choviar');
+
   const exactChoviarPrice = baseChoviarMenu.reduce((sum, item) => {
     const qty = Number(item.qty) || 1;
     const rate = Number(item.price) || 0;
     return sum + (qty * rate);
   }, 0);
-  const fullChoviarPrice = Math.round(exactChoviarPrice / 5) * 5;
-  const fullChoviarDesc = baseChoviarMenu.map(item => item.qty && Number(item.qty) > 0 ? `${item.name} (${item.qty})` : item.name).join(', ');
+  const autoChoviarPrice = Math.round(exactChoviarPrice / 5) * 5;
+  const autoChoviarDesc = baseChoviarMenu.map(item => item.qty && Number(item.qty) > 0 ? `${item.name} (${item.qty})` : item.name).join(', ');
   
-  const familyChoviarPrice = Math.round((exactChoviarPrice * 1.5) / 5) * 5;
-  const familyChoviarDesc = baseChoviarMenu.map(item => {
+  const autoFamilyChoviarPrice = Math.round((exactChoviarPrice * 1.5) / 5) * 5;
+  const autoFamilyChoviarDesc = baseChoviarMenu.map(item => {
     const qty = item.qty && Number(item.qty) > 0 ? Number(item.qty) * 1.5 : 1.5;
     return `${qty} ${item.name}`;
   }).join(', ');
 
-  const choviarMenu = baseChoviarMenu.length > 0 ? [
-    { name: 'Choviar', description: fullChoviarDesc, price: fullChoviarPrice, category: 'Choviar', available: metadata.choviarClosed !== 'Yes' },
-    { name: 'Family Choviar', description: familyChoviarDesc, price: familyChoviarPrice, category: 'Choviar', available: metadata.choviarClosed !== 'Yes' },
+  const choviarComboCard = savedChoviarCard
+    ? {
+        ...savedChoviarCard,
+        name: savedChoviarCard.name || 'Choviar',
+        description: (savedChoviarCard.description || '').trim() || autoChoviarDesc,
+        price: Number(savedChoviarCard.price) > 0 ? Number(savedChoviarCard.price) : autoChoviarPrice,
+        category: 'Choviar',
+        available: metadata.choviarClosed !== 'Yes' && savedChoviarCard.available !== false
+      }
+    : { name: 'Choviar', description: autoChoviarDesc, price: autoChoviarPrice, category: 'Choviar', available: metadata.choviarClosed !== 'Yes' };
+
+  const familyChoviarComboCard = savedFamilyChoviarCard
+    ? {
+        ...savedFamilyChoviarCard,
+        name: 'Family Choviar',
+        description: (savedFamilyChoviarCard.description || '').trim() || autoFamilyChoviarDesc,
+        price: Number(savedFamilyChoviarCard.price) > 0 ? Number(savedFamilyChoviarCard.price) : autoFamilyChoviarPrice,
+        category: 'Choviar',
+        available: metadata.choviarClosed !== 'Yes' && savedFamilyChoviarCard.available !== false
+      }
+    : { name: 'Family Choviar', description: autoFamilyChoviarDesc, price: autoFamilyChoviarPrice, category: 'Choviar', available: metadata.choviarClosed !== 'Yes' };
+
+  const choviarMenu = (baseChoviarMenu.length > 0 || savedChoviarCard || savedFamilyChoviarCard) ? [
+    choviarComboCard,
+    familyChoviarComboCard,
     ...baseChoviarMenu
   ] : [];
+
+  const scrollToSection = (sectionId) => {
+    const el = document.getElementById(sectionId);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
   const isCustomOrder = Object.values(cart).some(i => i.quantity > 0 && (i.category === 'Individual' || i.isCustom));
 
@@ -531,6 +564,22 @@ export default function MenuPage() {
         </div>
       </div>
 
+      {/* ── Payment Screenshot Reminder Row ── */}
+      <div className="bg-blue-50 border-b border-blue-100 text-jts-navy text-center py-2 px-4">
+        <p className="max-w-md mx-auto text-xs font-semibold">
+          💳 Send payment screenshot if paying online
+        </p>
+      </div>
+
+      {/* ── Custom Announcement Banner ── */}
+      {(metadata?.announcement || '').trim() && (
+        <div className="bg-amber-50 border-y border-amber-200 text-amber-950 text-center py-2.5 px-4 shadow-sm">
+          <p className="max-w-md mx-auto text-xs sm:text-sm font-semibold leading-snug whitespace-pre-line">
+            📢 {metadata.announcement.trim()}
+          </p>
+        </div>
+      )}
+
       {/* ── Content ── */}
       <main className="max-w-md mx-auto px-4 py-5">
         {!isMenuLive ? (
@@ -563,10 +612,33 @@ export default function MenuPage() {
 
         {isMenuLive && status !== 'CLOSED' && !loading && !error && menu.length > 0 && (
           <div className="flex flex-col gap-6">
+            {/* ── Quick Section Navigation (Lunch / Choviar) ── */}
+            {lunchMenu.length > 0 && choviarMenu.length > 0 && (
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('lunch-section')}
+                  className="py-2.5 px-3 bg-white hover:bg-red-50 border border-gray-200 hover:border-jts-red rounded-xl shadow-sm flex items-center justify-center gap-1.5 text-xs font-extrabold text-jts-navy uppercase tracking-wide transition active:scale-95"
+                >
+                  <span>🍽️</span>
+                  <span>Lunch Menu</span>
+                  <span className="text-jts-red">↓</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('choviar-section')}
+                  className="py-2.5 px-3 bg-jts-navy hover:opacity-95 border border-jts-navy rounded-xl shadow-sm flex items-center justify-center gap-1.5 text-xs font-extrabold text-white uppercase tracking-wide transition active:scale-95"
+                >
+                  <span>🌙</span>
+                  <span>Jump to Choviar</span>
+                  <span className="text-jts-gold">↓</span>
+                </button>
+              </div>
+            )}
             
             {/* ── Lunch Section ── */}
             {lunchMenu.length > 0 && (
-              <div className="flex flex-col gap-4">
+              <div id="lunch-section" className="flex flex-col gap-4 scroll-mt-24">
                 <div>
                   <div className="flex items-center gap-2 mb-2">
                     <h2 className="text-2xl font-bold text-gray-800 uppercase" style={{ fontFamily: "'Oswald', Impact, sans-serif" }}>Lunch</h2>
@@ -629,7 +701,7 @@ export default function MenuPage() {
 
             {/* ── Choviar Section ── */}
             {choviarMenu.length > 0 && (
-              <div className="flex flex-col gap-4 mt-2">
+              <div id="choviar-section" className="flex flex-col gap-4 mt-2 scroll-mt-24">
                 <div>
                   <div className="flex items-center justify-between mb-0.5">
                     <div className="flex items-center gap-2 flex-1">
@@ -662,6 +734,26 @@ export default function MenuPage() {
                   </div>
                 ) : (
                   <>
+                {/* Choviar Menu Summary Card (Matching Lunch Menu Card) */}
+                {baseChoviarMenu.length > 0 && (
+                  <div className="bg-white border-2 border-jts-gold rounded-xl p-3 shadow-sm relative overflow-hidden mb-2">
+                    <div className="absolute top-0 right-0 bg-jts-gold text-jts-navy text-[10px] font-bold px-2 py-1 rounded-bl-lg">CHOVIAR MENU</div>
+                    <div className="grid grid-cols-2 gap-y-2 gap-x-4 mt-1 pr-2">
+                      {baseChoviarMenu.map((item, idx) => (
+                        <div key={item.name || idx}>
+                          <span className="text-[10px] text-gray-500 font-bold uppercase tracking-wide block">
+                            Item {idx + 1}
+                          </span>
+                          <span className="text-sm font-semibold text-gray-800">
+                            {item.name}
+                            {item.qty && Number(item.qty) > 0 ? ` (${item.qty})` : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {choviarMenu.filter(item => ['Choviar Special', 'Choviar', 'Full Choviar', 'Family Choviar'].includes(item.name)).map((item, idx) => (
                   <TiffinCard key={item.name} item={item} cart={cart} updateQuantity={updateQuantity} animDelay={idx * 70} />
                 ))}
@@ -693,6 +785,22 @@ export default function MenuPage() {
           </div>
         )}
 
+        {/* ── Order Snacks CTA Button ── */}
+        {!loading && !error && (
+          <div className="mt-7">
+            <a
+              href="https://jts-ordering-app-872367953081.asia-south1.run.app"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="group relative flex items-center justify-center gap-2.5 w-full py-4 px-5 rounded-2xl bg-gradient-to-r from-jts-red to-jts-crimson text-white font-extrabold text-base tracking-wide shadow-lg border-2 border-jts-gold hover:brightness-110 active:scale-95 transition-all"
+            >
+              <span className="animate-bounce text-xl">🥨</span>
+              <span className="uppercase drop-shadow-sm">Order Snacks from JTS</span>
+              <span className="text-lg font-black text-jts-gold group-hover:translate-x-1 transition-transform">→</span>
+            </a>
+          </div>
+        )}
+
         {/* ── Contact footer ── */}
         {status !== 'CLOSED' && !loading && !error && menu.length > 0 && (
           <div className="mt-8 bg-jts-navy rounded-2xl p-4 text-center">
@@ -704,7 +812,6 @@ export default function MenuPage() {
             
             <div className="mt-4 pt-3 border-t border-blue-900/50 text-gray-300 text-xs flex flex-col gap-1.5 font-medium">
               <p>📞 Calling time: 10 AM – 10 PM</p>
-              <p>💳 Send payment screenshot if paying online</p>
               <p>❗ Kindly avoid repeated calls – will call back!</p>
               <p>✉️ Message if urgent</p>
             </div>
