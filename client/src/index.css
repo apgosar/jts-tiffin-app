@@ -67,26 +67,99 @@ html {
 
 /* Print Optimization for Kitchen Packing List */
 @media print {
+  @page {
+    size: A4 portrait;
+    margin: 5mm 6mm;
+  }
+  html, body {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    background-color: white !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
   /* Hide UI elements */
   header, nav, button, .print-hide {
     display: none !important;
   }
+  /* Use full page width with zero extra wrapper margins/padding */
+  main, .max-w-2xl, .max-w-3xl, .max-w-4xl {
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .min-h-screen {
+    min-height: auto !important;
+    padding-bottom: 0 !important;
+  }
   /* Remove backgrounds and shadows */
-  body, .bg-gray-50, .bg-white {
+  .bg-gray-50, .bg-white {
     background-color: white !important;
   }
   .shadow-sm, .shadow-md, .shadow-lg {
     box-shadow: none !important;
   }
-  /* Force table formatting */
+  /* Compact table formatting to fit 35+ orders per page */
   table {
     width: 100% !important;
     border-collapse: collapse !important;
+    font-size: 10px !important;
+    line-height: 1.15 !important;
+  }
+  /* Auto-fit compact column widths for Kitchen Lunch print table */
+  table.kitchen-lunch-print-table {
+    width: fit-content !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    table-layout: auto !important;
+    margin-left: 0 !important;
+    margin-right: auto !important;
+  }
+  table.kitchen-lunch-print-table th,
+  table.kitchen-lunch-print-table td {
+    width: auto !important;
+    min-width: 0 !important;
+    padding: 2px 4px !important;
+    white-space: nowrap !important;
+    font-size: 9.5px !important;
+  }
+  table.kitchen-lunch-print-table thead th,
+  table.kitchen-lunch-print-table tfoot th {
+    font-size: 8.5px !important;
+    padding: 2.5px 4px !important;
+  }
+  table.kitchen-lunch-print-table .col-sr {
+    padding-left: 3px !important;
+    padding-right: 3px !important;
+    text-align: center !important;
+  }
+  table.kitchen-lunch-print-table .col-name,
+  table.kitchen-lunch-print-table .col-locality {
+    padding-left: 4px !important;
+    padding-right: 6px !important;
   }
   th, td {
-    border: 1px solid #ccc !important;
-    padding: 8px !important;
+    border: 1px solid #999 !important;
+    padding: 2px 4px !important;
     color: black !important;
+    line-height: 1.15 !important;
+    font-size: 10px !important;
+  }
+  thead th {
+    font-size: 9px !important;
+    padding: 3px 4px !important;
+    background-color: #f3f4f6 !important;
+  }
+  tfoot td {
+    font-size: 10px !important;
+    padding: 3px 4px !important;
+    background-color: #f3f4f6 !important;
+  }
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .bg-red-50 {
     background-color: #f9f9f9 !important;
