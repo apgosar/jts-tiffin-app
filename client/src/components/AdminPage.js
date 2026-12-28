@@ -3,6 +3,7 @@ import JtsLogo from './JtsLogo';
 import {
   getAdminOrders,
   updateAdminMenu,
+  getAdminMenuHistory,
   getKitchenSummary,
   updateAdminDeliveryBatch,
   createAdminOrder,
@@ -11,8 +12,14 @@ import {
   getAdminCustomers,
   createAdminCustomer,
   updateAdminCustomer,
-  createAdminBulkOrder
+  getBulkQuotations,
+  createBulkQuotation,
+  updateBulkQuotation,
+  deleteBulkQuotation,
+  convertBulkQuotation,
+  updateAdminOrder
 } from '../services/api';
+import { downloadQuotationPdf, shareQuotationOnWhatsApp } from '../utils/quotePdf';
 import { toBlob } from 'html-to-image';
 import * as XLSX from 'xlsx';
 
@@ -93,17 +100,6 @@ function TabBtn({ active, onClick, children }) {
   );
 }
 
-// ─── Stat Card ────────────────────────────────────────────────────────────────
-function StatCard({ label, value, sub, color = 'text-gray-800' }) {
-  return (
-    <div className="bg-white rounded-xl border border-gray-100 p-3 text-center">
-      <p className={`text-2xl font-black ${color}`}>{value}</p>
-      {sub && <p className="text-xs text-gray-400">{sub}</p>}
-      <p className="text-xs text-gray-500 mt-0.5">{label}</p>
-    </div>
-  );
-}
-
 function WhatsAppIcon({ className = "w-4 h-4" }) {
   return (
     <svg className={className} fill="currentColor" viewBox="0 0 24 24">
@@ -121,7 +117,7 @@ function getCustomerWhatsAppLink(phone) {
 }
 
 // ─── Order Detail Modal ───────────────────────────────────────────────────────
-function OrderModal({ order, onClose }) {
+function OrderModal({ order, onClose, onCancelOrder, cancelling }) {
   if (!order) return null;
   return (
     <div className="fixed inset-0 z-50 bg-black/40 flex items-end sm:items-center justify-center p-4" onClick={onClose}>
@@ -194,6 +190,18 @@ function OrderModal({ order, onClose }) {
                 <span className="text-jts-red">₹{order.grandTotal.toLocaleString('en-IN')}</span>
               </div>
             </section>
+            {onCancelOrder && order.status !== 'CANCELLED' && (
+              <div className="pt-3 border-t border-gray-100">
+                <button
+                  type="button"
+                  disabled={cancelling}
+                  onClick={() => onCancelOrder(order)}
+                  className="w-full py-2.5 px-4 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-xl font-bold text-sm transition disabled:opacity-50"
+                >
+                  {cancelling ? 'Cancelling…' : '❌ Cancel This Order'}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -758,10 +766,78 @@ const TIFFIN_DEFAULTS = [
   { name: 'Choviar Special', description: 'Ragdo, 4 Kelawada, Dal Khichdi', price: 160, available: true, category: 'Choviar', qty: 4 },
 ];
 
+const CHOVIAR_COMBO_NAMES = ['Choviar', 'Full Choviar', 'Choviar Special', 'Family Choviar'];
+const isChoviarComboName = (name) => CHOVIAR_COMBO_NAMES.includes(String(name || '').trim());
+
+const computeChoviarComboDefaults = (list) => {
+  const baseItems = (list || []).filter(
+    i => i.category === 'Choviar' && !isChoviarComboName(i.name) && String(i.name || '').trim() !== ''
+  );
+  const exactPrice = baseItems.reduce(
+    (sum, it) => sum + ((Number(it.qty) || 1) * (Number(it.price) || 0)),
+    0
+  );
+  const regularPrice = Math.round(exactPrice / 5) * 5;
+  const familyPrice = Math.round((exactPrice * 1.5) / 5) * 5;
+  const regularDesc = baseItems
+    .map(it => (it.qty && Number(it.qty) > 0 ? `${it.name.trim()} (${it.qty})` : it.name.trim()))
+    .join(', ');
+  const familyDesc = baseItems
+    .map(it => {
+      const q = it.qty && Number(it.qty) > 0 ? Number(it.qty) * 1.5 : 1.5;
+      return `${q} ${it.name.trim()}`;
+    })
+    .join(', ');
+  return {
+    hasBase: baseItems.length > 0,
+    regular: { description: regularDesc, price: regularPrice },
+    family: { description: familyDesc, price: familyPrice }
+  };
+};
+
+const syncChoviarCombos = (nextItems, prevItems = null) => {
+  const nextDefaults = computeChoviarComboDefaults(nextItems);
+  const prevDefaults = prevItems ? computeChoviarComboDefaults(prevItems) : null;
+  if (!nextDefaults.hasBase) return nextItems;
+
+  let updated = [...nextItems];
+
+  const syncOne = (matchNames, defaultName, nextDef, prevDef) => {
+    const idx = updated.findIndex(i => i.category === 'Choviar' && matchNames.includes(String(i.name || '').trim()));
+    if (idx === -1) {
+      updated.push({
+        name: defaultName,
+        description: nextDef.description,
+        price: nextDef.price,
+        available: true,
+        category: 'Choviar'
+      });
+    } else if (prevDef) {
+      const cur = updated[idx];
+      const curDesc = String(cur.description || '').trim();
+      const shouldUpdateDesc = !curDesc || curDesc === prevDef.description;
+      const curPrice = Number(cur.price) || 0;
+      const shouldUpdatePrice = curPrice === 0 || curPrice === prevDef.price;
+      if (shouldUpdateDesc || shouldUpdatePrice) {
+        updated[idx] = {
+          ...cur,
+          description: shouldUpdateDesc ? nextDef.description : cur.description,
+          price: shouldUpdatePrice ? nextDef.price : cur.price
+        };
+      }
+    }
+  };
+
+  syncOne(['Choviar', 'Full Choviar', 'Choviar Special'], 'Choviar', nextDefaults.regular, prevDefaults?.regular || null);
+  syncOne(['Family Choviar'], 'Family Choviar', nextDefaults.family, prevDefaults?.family || null);
+  return updated;
+};
+
 function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
-  const [items, setItems]       = useState(currentMenu.length > 0 ? currentMenu : TIFFIN_DEFAULTS);
+  const [items, setItems]       = useState(() => syncChoviarCombos(currentMenu.length > 0 ? currentMenu : TIFFIN_DEFAULTS));
   const [metadata, setMetadata] = useState({
     sabji: '', sweet: '', dal: '', farsan: '', rice: '',
+    announcement: '',
     breadType: 'Roti',
     rotiPrice: '8', puriPrice: '5', parathaPrice: '12', theplaPrice: '12', riceHalfPrice: '15', riceFullPrice: '30',
     sabjiHalfPrice: '25', sabjiFullPrice: '50',
@@ -772,10 +848,208 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
   });
   const [saving, setSaving]     = useState(false);
   const [msg, setMsg]           = useState('');
+  const [menuHistory, setMenuHistory] = useState([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [historyDateFilter, setHistoryDateFilter] = useState('');
+  const [historySearch, setHistorySearch] = useState('');
+  const [activeLunchSuggestField, setActiveLunchSuggestField] = useState(null);
+  const [activeChoviarSuggestIdx, setActiveChoviarSuggestIdx] = useState(null);
+
+  const fetchMenuHistory = useCallback(async () => {
+    setLoadingHistory(true);
+    try {
+      const res = await getAdminMenuHistory(password);
+      setMenuHistory(res.data?.history || []);
+    } catch {
+      /* ignore history load errors so menu editing still works */
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, [password]);
+
+  useEffect(() => {
+    if (password) fetchMenuHistory();
+  }, [password, fetchMenuHistory]);
+
+  const applyLunchFromHistory = (entry, notify = true) => {
+    if (!entry || !entry.lunch) return;
+    const l = entry.lunch;
+    const nextMeta = {
+      ...metadata,
+      breadType: l.breadType || 'Roti',
+      sabji: l.sabji || '',
+      sabjiPrice: l.sabjiPrice !== undefined ? String(l.sabjiPrice) : '',
+      dal: l.dal || '',
+      rice: l.rice || '',
+      farsan: l.farsan || '',
+      farsanPrice: l.farsanPrice !== undefined ? String(l.farsanPrice) : '',
+      farsanAvailable: l.farsanAvailable || 'No',
+      sweet: l.sweet || '',
+      sweetPrice: l.sweetPrice !== undefined ? String(l.sweetPrice) : '',
+      sweetAvailable: l.sweetAvailable || 'No',
+      namkeenAvailable: l.namkeenAvailable || 'No',
+      saladAvailable: l.saladAvailable || 'No',
+      rotiPrice: l.rotiPrice !== undefined ? String(l.rotiPrice) : metadata.rotiPrice,
+      parathaPrice: l.parathaPrice !== undefined ? String(l.parathaPrice) : metadata.parathaPrice,
+      puriPrice: l.puriPrice !== undefined ? String(l.puriPrice) : metadata.puriPrice,
+      theplaPrice: l.theplaPrice !== undefined ? String(l.theplaPrice) : metadata.theplaPrice,
+      sabjiHalfPrice: l.sabjiHalfPrice !== undefined ? String(l.sabjiHalfPrice) : metadata.sabjiHalfPrice,
+      sabjiFullPrice: l.sabjiFullPrice !== undefined ? String(l.sabjiFullPrice) : metadata.sabjiFullPrice,
+      dalHalfPrice: l.dalHalfPrice !== undefined ? String(l.dalHalfPrice) : metadata.dalHalfPrice,
+      dalFullPrice: l.dalFullPrice !== undefined ? String(l.dalFullPrice) : metadata.dalFullPrice,
+      riceHalfPrice: l.riceHalfPrice !== undefined ? String(l.riceHalfPrice) : metadata.riceHalfPrice,
+      riceFullPrice: l.riceFullPrice !== undefined ? String(l.riceFullPrice) : metadata.riceFullPrice
+    };
+    setMetadata(nextMeta);
+
+    if (Array.isArray(l.items) && l.items.length > 0) {
+      const mealConfig = getDynamicMealConfig(nextMeta);
+      setItems(prev => {
+        const existingLunchByName = {};
+        prev.filter(i => (i.category || 'Lunch') !== 'Choviar').forEach(i => {
+          existingLunchByName[i.name] = i;
+        });
+        const choviarOnly = prev.filter(i => i.category === 'Choviar');
+        const restoredLunch = l.items.map(i => {
+          const existing = existingLunchByName[i.name];
+          const fallbackDesc = mealConfig[i.name]?.description || existing?.description || '';
+          const desc = (i.description && String(i.description).trim()) ? i.description : fallbackDesc;
+          return {
+            name: i.name,
+            description: desc,
+            price: Number(i.price) || 0,
+            basePrice: Number(i.price) || 0,
+            available: i.available !== false,
+            category: 'Lunch'
+          };
+        });
+        return [...restoredLunch, ...choviarOnly];
+      });
+    }
+    setActiveLunchSuggestField(null);
+    if (notify) {
+      setMsg(`✅ Autocompleted Lunch menu & prices from ${entry.date}!`);
+      setTimeout(() => setMsg(''), 4000);
+    }
+  };
+
+  const applyChoviarFromHistory = (entry, notify = true) => {
+    if (!entry || !entry.choviar) return;
+    const c = entry.choviar;
+    if (Array.isArray(c.items) && c.items.length > 0) {
+      setItems(prev => {
+        const lunchOnly = prev.filter(i => (i.category || 'Lunch') !== 'Choviar');
+        const restoredChoviar = c.items.map(i => ({
+          name: i.name,
+          description: i.description || '',
+          price: Number(i.price) || 0,
+          qty: i.qty || '',
+          available: i.available !== false,
+          category: 'Choviar'
+        }));
+        return syncChoviarCombos([...lunchOnly, ...restoredChoviar]);
+      });
+    }
+    setActiveChoviarSuggestIdx(null);
+    if (notify) {
+      setMsg(`✅ Autocompleted Choviar menu & prices from ${entry.date}!`);
+      setTimeout(() => setMsg(''), 4000);
+    }
+  };
+
+  const applyFullDayFromHistory = (entry) => {
+    applyLunchFromHistory(entry, false);
+    applyChoviarFromHistory(entry, false);
+    setShowHistoryModal(false);
+    setMsg(`✅ Loaded full Lunch & Choviar menu from ${entry.date}!`);
+    setTimeout(() => setMsg(''), 4000);
+  };
+
+  const getLunchSuggestions = (query) => {
+    const q = String(query || '').trim().toLowerCase();
+    if (q.length < 2) return [];
+    const seen = new Set();
+    const matches = [];
+    for (const h of menuHistory) {
+      const l = h.lunch;
+      if (!l) continue;
+      const haystack = [l.sabji, l.dal, l.rice, l.farsan, l.sweet, l.breadType].filter(Boolean).join(' ').toLowerCase();
+      if (!haystack.includes(q)) continue;
+      const sig = `${l.sabji}|${l.dal}|${l.rice}|${l.farsan}|${l.sweet}|${l.breadType}|${(l.items || []).map(i => `${i.name}:${i.price}`).join(',')}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      matches.push(h);
+      if (matches.length >= 6) break;
+    }
+    return matches;
+  };
+
+  const getChoviarSuggestions = (query) => {
+    const q = String(query || '').trim().toLowerCase();
+    if (q.length < 2) return [];
+    const seen = new Set();
+    const matches = [];
+    for (const h of menuHistory) {
+      const cItems = (h.choviar?.items || []).filter(ci => !isChoviarComboName(ci.name));
+      if (cItems.length === 0) continue;
+      const haystack = cItems.map(i => i.name).join(' ').toLowerCase();
+      if (!haystack.includes(q)) continue;
+      const sig = cItems.map(i => `${i.name}:${i.qty || ''}:${i.price}`).join('|');
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      matches.push(h);
+      if (matches.length >= 6) break;
+    }
+    return matches;
+  };
+
+  const renderLunchSuggestDropdown = (fieldKey, queryValue) => {
+    if (activeLunchSuggestField !== fieldKey) return null;
+    const matches = getLunchSuggestions(queryValue);
+    if (matches.length === 0) return null;
+    return (
+      <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-gray-200 rounded-xl shadow-lg max-h-60 overflow-y-auto divide-y divide-gray-100">
+        <div className="px-3 py-1.5 bg-blue-50 text-[10px] font-bold text-jts-navy uppercase tracking-wide flex justify-between items-center">
+          <span>⚡ Autocomplete Full Lunch Menu from History</span>
+          <button type="button" onMouseDown={() => setActiveLunchSuggestField(null)} className="text-gray-400 hover:text-gray-700">✕</button>
+        </div>
+        {matches.map((h) => {
+          const l = h.lunch || {};
+          const priceSummary = (l.items || []).map(i => `${i.name}: ₹${i.price}`).join(' • ');
+          return (
+            <button
+              key={h.dateKey}
+              type="button"
+              onMouseDown={(e) => { e.preventDefault(); applyLunchFromHistory(h); }}
+              className="w-full text-left px-3 py-2 hover:bg-red-50/60 transition flex flex-col gap-0.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-gray-900">
+                  {[l.sabji, l.dal, l.rice].filter(Boolean).join(' • ') || 'Lunch Menu'}
+                </span>
+                <span className="text-[10px] font-bold bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded shrink-0">
+                  {h.date}
+                </span>
+              </div>
+              <p className="text-[11px] text-gray-600">
+                {l.breadType || 'Roti'}
+                {l.farsanAvailable === 'Yes' && l.farsan ? ` • Farsan: ${l.farsan}` : ''}
+                {l.sweetAvailable === 'Yes' && l.sweet ? ` • Sweet: ${l.sweet}` : ''}
+              </p>
+              {priceSummary && (
+                <p className="text-[10px] text-jts-red font-semibold truncate">{priceSummary}</p>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
 
   useEffect(() => {
     if (currentMenu.length > 0) {
-      setItems(currentMenu);
+      setItems(syncChoviarCombos(currentMenu));
     } else {
       setItems([
         { name: 'Mini Lunch',  description: '3 Roti, 1/2 Sabji, 1/2 Dal, 1/2 Rice, Salad / Sweet / Namkeen / Farsan', price: 140, available: true, category: 'Lunch' },
@@ -820,6 +1094,7 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
 
   const updateItem = (idx, field, value) => {
     setItems(prev => {
+      const targetItem = prev[idx];
       const newItems = prev.map((item, i) => i === idx ? { ...item, [field]: value } : item);
       
       // If basePrice is changed, recalculate total price
@@ -835,7 +1110,24 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
          }
          newItems[idx].price = newPrice;
       }
+
+      // If a base Choviar item changed, auto-sync Choviar & Family Choviar combo cards
+      if (targetItem && targetItem.category === 'Choviar' && !isChoviarComboName(targetItem.name)) {
+        return syncChoviarCombos(newItems, prev);
+      }
       return newItems;
+    });
+  };
+
+  const resetChoviarComboToAuto = (idx) => {
+    setItems(prev => {
+      const defaults = computeChoviarComboDefaults(prev);
+      if (!defaults.hasBase) return prev;
+      const target = prev[idx];
+      if (!target) return prev;
+      const isFamily = String(target.name || '').trim() === 'Family Choviar';
+      const def = isFamily ? defaults.family : defaults.regular;
+      return prev.map((it, i) => i === idx ? { ...it, description: def.description, price: def.price } : it);
     });
   };
 
@@ -916,12 +1208,21 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
   };
 
   const removeItem = (idx) => {
-    setItems(prev => prev.filter((_, i) => i !== idx));
+    setItems(prev => {
+      const removed = prev[idx];
+      const next = prev.filter((_, i) => i !== idx);
+      if (removed && removed.category === 'Choviar' && !isChoviarComboName(removed.name)) {
+        return syncChoviarCombos(next, prev);
+      }
+      return next;
+    });
   };
 
   const moveChoviarItem = (idx, direction) => {
     setItems(prev => {
-      const choviarIndices = prev.map((item, i) => item.category === 'Choviar' ? i : -1).filter(i => i !== -1);
+      const choviarIndices = prev
+        .map((item, i) => (item.category === 'Choviar' && !isChoviarComboName(item.name)) ? i : -1)
+        .filter(i => i !== -1);
       const choviarPos = choviarIndices.indexOf(idx);
       const targetPos = choviarPos + direction;
       if (targetPos < 0 || targetPos >= choviarIndices.length) return prev;
@@ -930,7 +1231,7 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
       const temp = newItems[idx];
       newItems[idx] = newItems[targetIdx];
       newItems[targetIdx] = temp;
-      return newItems;
+      return syncChoviarCombos(newItems, prev);
     });
   };
 
@@ -957,6 +1258,7 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
       setMsg(`✅ Menu saved successfully!${recMsg}`);
       // Notify parent so currentMenu stays in sync — prevents qty/fields resetting on tab switch
       if (onMenuSaved) onMenuSaved(items, metadata);
+      fetchMenuHistory();
     } catch (err) {
       setMsg('❌ ' + (err.response?.data?.error || 'Failed to save menu.'));
     } finally {
@@ -986,6 +1288,7 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
       if (cancelledCount > 0) recMsg += ` Cancelled ${cancelledCount} recurring orders due to meal closure.`;
       setMsg(`✅ Menu is now LIVE for ${target === 'today' ? 'TODAY' : 'TOMORROW'} (${dateStr})!${recMsg}`);
       if (onMenuSaved) onMenuSaved(items, newMeta);
+      fetchMenuHistory();
     } catch (err) {
       setMsg('❌ ' + (err.response?.data?.error || 'Failed to make menu live.'));
     } finally {
@@ -1040,7 +1343,14 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
             </button>
           )}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setShowHistoryModal(true)}
+            className="bg-white border border-jts-navy/30 text-jts-navy px-3 py-1 rounded-lg text-xs font-bold hover:bg-blue-50 shadow-sm transition flex items-center gap-1"
+          >
+            📜 Menu History {menuHistory.length > 0 ? `(${menuHistory.length})` : ''}
+          </button>
           <button onClick={loadPresets} className="bg-jts-navy text-white px-3 py-1 rounded-lg text-xs font-bold hover:bg-blue-900 shadow-sm transition">
             Load Presets
           </button>
@@ -1088,6 +1398,32 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
         </div>
       )}
 
+      {/* Announcement Banner Input */}
+      <div className="bg-white rounded-xl border border-gray-100 p-4 shadow-sm flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <label className="text-xs font-bold text-gray-800 block">📢 App Announcement Banner</label>
+            <p className="text-[11px] text-gray-500">Leave blank to hide. Any text entered here will appear as a banner at the top of the app.</p>
+          </div>
+          {metadata.announcement && (
+            <button
+              type="button"
+              onClick={() => updateMeta('announcement', '')}
+              className="text-xs font-semibold text-gray-500 hover:text-jts-red px-2 py-1 rounded-lg hover:bg-red-50 transition shrink-0"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        <textarea
+          rows={2}
+          value={metadata.announcement || ''}
+          onChange={e => updateMeta('announcement', e.target.value)}
+          placeholder="Type an announcement to display at the top of the app..."
+          className="w-full text-sm border border-gray-200 rounded-lg px-3 py-2 focus:ring-2 focus:ring-jts-red focus:outline-none resize-y"
+        />
+      </div>
+
       {/* Metadata Section */}
       <div className="bg-white rounded-xl border border-gray-100 p-4 shadow-sm flex flex-col gap-4">
         <h3 className="text-sm font-bold text-gray-800 border-b pb-2">Custom Order & Lunch Details</h3>
@@ -1119,50 +1455,95 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
 
 
         {/* Rice */}
-        <div>
+        <div className="relative">
           <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wide block mb-1">Rice Name</label>
-          <input type="text" value={metadata.rice || ''} onChange={e => updateMeta('rice', e.target.value)} placeholder="e.g. Jeera Rice" className="w-full text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none" />
+          <input
+            type="text"
+            value={metadata.rice || ''}
+            onFocus={() => setActiveLunchSuggestField('rice')}
+            onBlur={() => setTimeout(() => setActiveLunchSuggestField(f => f === 'rice' ? null : f), 150)}
+            onChange={e => { updateMeta('rice', e.target.value); setActiveLunchSuggestField('rice'); }}
+            placeholder="e.g. Jeera Rice"
+            className="w-full text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none"
+          />
+          {renderLunchSuggestDropdown('rice', metadata.rice)}
         </div>
 
         {/* Sabji */}
-        <div>
+        <div className="relative">
           <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wide block mb-1">Sabji</label>
           <div className="flex flex-wrap sm:flex-nowrap gap-2 items-center">
-            <input type="text" value={metadata.sabji || ''} onChange={e => updateMeta('sabji', e.target.value)} placeholder="Name (e.g. Bhindi)" className="flex-1 min-w-[120px] text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none" />
+            <input
+              type="text"
+              value={metadata.sabji || ''}
+              onFocus={() => setActiveLunchSuggestField('sabji')}
+              onBlur={() => setTimeout(() => setActiveLunchSuggestField(f => f === 'sabji' ? null : f), 150)}
+              onChange={e => { updateMeta('sabji', e.target.value); setActiveLunchSuggestField('sabji'); }}
+              placeholder="Name (e.g. Bhindi)"
+              className="flex-1 min-w-[120px] text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none"
+            />
             <input type="number" value={metadata.sabjiPrice || ''} onChange={e => updateMeta('sabjiPrice', e.target.value)} placeholder="Premium ₹" className="w-24 text-sm border border-gray-200 rounded-lg px-2 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none" />
           </div>
+          {renderLunchSuggestDropdown('sabji', metadata.sabji)}
         </div>
 
         {/* Dal / Kadhi */}
-        <div>
+        <div className="relative">
           <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wide block mb-1">Dal / Kadhi Name</label>
-          <input type="text" value={metadata.dal || ''} onChange={e => updateMeta('dal', e.target.value)} placeholder="e.g. Gujarati Dal / Kadhi" className="w-full text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none" />
+          <input
+            type="text"
+            value={metadata.dal || ''}
+            onFocus={() => setActiveLunchSuggestField('dal')}
+            onBlur={() => setTimeout(() => setActiveLunchSuggestField(f => f === 'dal' ? null : f), 150)}
+            onChange={e => { updateMeta('dal', e.target.value); setActiveLunchSuggestField('dal'); }}
+            placeholder="e.g. Gujarati Dal / Kadhi"
+            className="w-full text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none"
+          />
+          {renderLunchSuggestDropdown('dal', metadata.dal)}
         </div>
 
         {/* Farsan */}
-        <div>
+        <div className="relative">
           <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wide block mb-1">Farsan</label>
           <div className="flex flex-wrap sm:flex-nowrap gap-2 items-center">
-            <input type="text" value={metadata.farsan || ''} onChange={e => updateMeta('farsan', e.target.value)} placeholder="e.g. Dhokla" className="flex-1 min-w-[120px] text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none" />
+            <input
+              type="text"
+              value={metadata.farsan || ''}
+              onFocus={() => setActiveLunchSuggestField('farsan')}
+              onBlur={() => setTimeout(() => setActiveLunchSuggestField(f => f === 'farsan' ? null : f), 150)}
+              onChange={e => { updateMeta('farsan', e.target.value); setActiveLunchSuggestField('farsan'); }}
+              placeholder="e.g. Dhokla"
+              className="flex-1 min-w-[120px] text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none"
+            />
             <input type="number" value={metadata.farsanPrice || ''} onChange={e => updateMeta('farsanPrice', e.target.value)} placeholder="₹" className="w-16 text-sm border border-gray-200 rounded-lg px-2 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none" />
             <label className="flex items-center gap-1 cursor-pointer text-xs font-bold text-gray-600 bg-gray-100 px-2 py-1.5 rounded-lg border border-gray-200 whitespace-nowrap">
               <input type="checkbox" checked={metadata.farsanAvailable === 'Yes'} onChange={e => updateMeta('farsanAvailable', e.target.checked ? 'Yes' : 'No')} className="w-4 h-4 text-jts-red" />
               On
             </label>
           </div>
+          {renderLunchSuggestDropdown('farsan', metadata.farsan)}
         </div>
 
         {/* Sweet */}
-        <div>
+        <div className="relative">
           <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wide block mb-1">Sweet</label>
           <div className="flex flex-wrap sm:flex-nowrap gap-2 items-center">
-            <input type="text" value={metadata.sweet || ''} onChange={e => updateMeta('sweet', e.target.value)} placeholder="e.g. Aamras" className="flex-1 min-w-[120px] text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none" />
+            <input
+              type="text"
+              value={metadata.sweet || ''}
+              onFocus={() => setActiveLunchSuggestField('sweet')}
+              onBlur={() => setTimeout(() => setActiveLunchSuggestField(f => f === 'sweet' ? null : f), 150)}
+              onChange={e => { updateMeta('sweet', e.target.value); setActiveLunchSuggestField('sweet'); }}
+              placeholder="e.g. Aamras"
+              className="flex-1 min-w-[120px] text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none"
+            />
             <input type="number" value={metadata.sweetPrice || ''} onChange={e => updateMeta('sweetPrice', e.target.value)} placeholder="₹" className="w-16 text-sm border border-gray-200 rounded-lg px-2 py-1.5 focus:ring-2 focus:ring-jts-red focus:outline-none" />
             <label className="flex items-center gap-1 cursor-pointer text-xs font-bold text-gray-600 bg-gray-100 px-2 py-1.5 rounded-lg border border-gray-200 whitespace-nowrap">
               <input type="checkbox" checked={metadata.sweetAvailable === 'Yes'} onChange={e => updateMeta('sweetAvailable', e.target.checked ? 'Yes' : 'No')} className="w-4 h-4 text-jts-red" />
               On
             </label>
           </div>
+          {renderLunchSuggestDropdown('sweet', metadata.sweet)}
         </div>
 
         {/* Closed Status */}
@@ -1197,7 +1578,7 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
           <button onClick={addChoviarItem} className="text-xs font-bold text-white bg-jts-red hover:bg-jts-crimson px-2 py-1 rounded-lg shadow-sm transition">+ Add Item</button>
         </div>
         
-        {items.filter(i => i.category === 'Choviar').length > 0 ? (
+        {items.filter(i => i.category === 'Choviar' && !isChoviarComboName(i.name)).length > 0 ? (
           <div className="overflow-x-auto">
             <div className="flex flex-col gap-2 min-w-[400px] pb-1">
               <div className="grid grid-cols-[1fr_60px_80px_40px_64px] gap-2 text-[10px] font-bold text-gray-500 uppercase tracking-wide px-1">
@@ -1208,51 +1589,98 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
                 <span className="text-right">Action</span>
               </div>
               {items.map((item, idx) => {
-                if (item.category !== 'Choviar') return null;
-                const choviarIndices = items.map((it, i) => it.category === 'Choviar' ? i : -1).filter(i => i !== -1);
+                if (item.category !== 'Choviar' || isChoviarComboName(item.name)) return null;
+                const choviarIndices = items
+                  .map((it, i) => (it.category === 'Choviar' && !isChoviarComboName(it.name)) ? i : -1)
+                  .filter(i => i !== -1);
                 const isFirst = choviarIndices[0] === idx;
                 const isLast = choviarIndices[choviarIndices.length - 1] === idx;
                 return (
-                  <div key={idx} className="grid grid-cols-[1fr_60px_80px_40px_64px] gap-2 items-center bg-gray-50 p-2 rounded-lg border border-gray-100">
-                    <input type="text" value={item.name} onChange={e => updateItem(idx, 'name', e.target.value)} className="w-full text-sm border border-gray-200 rounded-md px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-jts-red bg-white" placeholder="Name" />
-                    <input
-                      type="number"
-                      min="1"
-                      value={item.qty || ''}
-                      onChange={e => updateItem(idx, 'qty', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
-                      className="w-full text-sm text-center border border-gray-200 rounded-md px-1 py-1.5 focus:outline-none focus:ring-1 focus:ring-jts-red bg-white"
-                      placeholder="—"
-                    />
-                    <input type="number" value={item.price} onChange={e => updateItem(idx, 'price', e.target.value)} className="w-full text-sm border border-gray-200 rounded-md px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-jts-red bg-white" placeholder="₹" />
-                    <input type="checkbox" checked={item.available} onChange={e => updateItem(idx, 'available', e.target.checked)} className="w-4 h-4 text-jts-red mx-auto" />
-                    <div className="flex items-center gap-1 justify-end">
-                      <button 
-                        type="button" 
-                        onClick={() => moveChoviarItem(idx, -1)} 
-                        disabled={isFirst}
-                        className="text-gray-500 hover:text-gray-800 disabled:opacity-20 p-0.5 text-xs font-bold transition"
-                        title="Move Up"
-                      >
-                        ▲
-                      </button>
-                      <button 
-                        type="button" 
-                        onClick={() => moveChoviarItem(idx, 1)} 
-                        disabled={isLast}
-                        className="text-gray-500 hover:text-gray-800 disabled:opacity-20 p-0.5 text-xs font-bold transition"
-                        title="Move Down"
-                      >
-                        ▼
-                      </button>
-                      <button 
-                        type="button" 
-                        onClick={() => removeItem(idx)} 
-                        className="text-red-500 hover:text-red-700 font-bold p-0.5 text-xs ml-0.5 transition"
-                        title="Remove"
-                      >
-                        ✕
-                      </button>
+                  <div key={idx} className="relative">
+                    <div className="grid grid-cols-[1fr_60px_80px_40px_64px] gap-2 items-center bg-gray-50 p-2 rounded-lg border border-gray-100">
+                      <input
+                        type="text"
+                        value={item.name}
+                        onFocus={() => setActiveChoviarSuggestIdx(idx)}
+                        onBlur={() => setTimeout(() => setActiveChoviarSuggestIdx(curr => curr === idx ? null : curr), 150)}
+                        onChange={e => { updateItem(idx, 'name', e.target.value); setActiveChoviarSuggestIdx(idx); }}
+                        className="w-full text-sm border border-gray-200 rounded-md px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-jts-red bg-white"
+                        placeholder="Name"
+                      />
+                      <input
+                        type="number"
+                        min="1"
+                        value={item.qty || ''}
+                        onChange={e => updateItem(idx, 'qty', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
+                        className="w-full text-sm text-center border border-gray-200 rounded-md px-1 py-1.5 focus:outline-none focus:ring-1 focus:ring-jts-red bg-white"
+                        placeholder="—"
+                      />
+                      <input type="number" value={item.price} onChange={e => updateItem(idx, 'price', e.target.value)} className="w-full text-sm border border-gray-200 rounded-md px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-jts-red bg-white" placeholder="₹" />
+                      <input type="checkbox" checked={item.available} onChange={e => updateItem(idx, 'available', e.target.checked)} className="w-4 h-4 text-jts-red mx-auto" />
+                      <div className="flex items-center gap-1 justify-end">
+                        <button 
+                          type="button" 
+                          onClick={() => moveChoviarItem(idx, -1)} 
+                          disabled={isFirst}
+                          className="text-gray-500 hover:text-gray-800 disabled:opacity-20 p-0.5 text-xs font-bold transition"
+                          title="Move Up"
+                        >
+                          ▲
+                        </button>
+                        <button 
+                          type="button" 
+                          onClick={() => moveChoviarItem(idx, 1)} 
+                          disabled={isLast}
+                          className="text-gray-500 hover:text-gray-800 disabled:opacity-20 p-0.5 text-xs font-bold transition"
+                          title="Move Down"
+                        >
+                          ▼
+                        </button>
+                        <button 
+                          type="button" 
+                          onClick={() => removeItem(idx)} 
+                          className="text-red-500 hover:text-red-700 font-bold p-0.5 text-xs ml-0.5 transition"
+                          title="Remove"
+                        >
+                          ✕
+                        </button>
+                      </div>
                     </div>
+                    {activeChoviarSuggestIdx === idx && (() => {
+                      const matches = getChoviarSuggestions(item.name);
+                      if (matches.length === 0) return null;
+                      return (
+                        <div className="mt-1 bg-white border border-orange-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-gray-100">
+                          <div className="px-3 py-1.5 bg-orange-50 text-[10px] font-bold text-orange-900 uppercase tracking-wide flex justify-between items-center">
+                            <span>⚡ Autocomplete Full Choviar Menu from History</span>
+                            <button type="button" onMouseDown={() => setActiveChoviarSuggestIdx(null)} className="text-gray-400 hover:text-gray-700">✕</button>
+                          </div>
+                          {matches.map((h) => {
+                            const cItems = (h.choviar?.items || []).filter(ci => !isChoviarComboName(ci.name));
+                            return (
+                              <button
+                                key={h.dateKey}
+                                type="button"
+                                onMouseDown={(e) => { e.preventDefault(); applyChoviarFromHistory(h); }}
+                                className="w-full text-left px-3 py-2 hover:bg-orange-50/60 transition flex flex-col gap-0.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-bold text-gray-900">
+                                    {cItems.map(ci => ci.name).join(' • ')}
+                                  </span>
+                                  <span className="text-[10px] font-bold bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded shrink-0">
+                                    {h.date}
+                                  </span>
+                                </div>
+                                <p className="text-[10px] text-jts-red font-semibold truncate">
+                                  {cItems.map(ci => `${ci.name}${ci.qty ? ` (${ci.qty})` : ''}: ₹${ci.price}`).join(' • ')}
+                                </p>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}
@@ -1334,15 +1762,107 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
         );
       })}
 
+      <button onClick={addLunchItem} className="w-full py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-600 font-bold rounded-xl transition text-sm border border-gray-300 border-dashed mb-1">
+        + Add Another Lunch Item
+      </button>
+
+      {/* Choviar Menu Cards (Editable Description & Price, Auto-Populated from Choviar Details) */}
+      {(() => {
+        const choviarComboIndices = items
+          .map((it, i) => (it.category === 'Choviar' && isChoviarComboName(it.name)) ? i : -1)
+          .filter(i => i !== -1);
+        const comboDefaults = computeChoviarComboDefaults(items);
+        if (choviarComboIndices.length === 0) return null;
+        return (
+          <>
+            <div className="flex items-center justify-between mt-2 px-1">
+              <h3 className="text-sm font-bold text-gray-800">Choviar Menu Cards</h3>
+              <span className="text-[11px] text-gray-500">Auto-populated from Choviar Details • Editable</span>
+            </div>
+            {choviarComboIndices.map((idx) => {
+              const item = items[idx];
+              const isFamily = String(item.name || '').trim() === 'Family Choviar';
+              const def = isFamily ? comboDefaults.family : comboDefaults.regular;
+              const isCustomized = comboDefaults.hasBase && (
+                String(item.description || '').trim() !== def.description ||
+                Number(item.price) !== def.price
+              );
+              return (
+                <div key={idx} className="bg-white rounded-xl border border-amber-200 p-4 flex flex-col gap-3 relative shadow-sm">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <input
+                      type="text"
+                      value={item.name}
+                      onChange={e => updateItem(idx, 'name', e.target.value)}
+                      placeholder="Card Name"
+                      className="font-bold text-sm uppercase tracking-wide border-b-2 border-jts-gold focus:outline-none focus:border-jts-red bg-transparent w-44 text-jts-navy"
+                      style={{ fontFamily: "'Oswald', sans-serif" }}
+                    />
+                    <div className="flex items-center gap-3">
+                      {comboDefaults.hasBase && (
+                        <button
+                          type="button"
+                          onClick={() => resetChoviarComboToAuto(idx)}
+                          className={`text-[11px] font-bold px-2 py-1 rounded-lg border transition ${
+                            isCustomized
+                              ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                              : 'bg-gray-50 text-gray-400 border-gray-200 hover:text-gray-600'
+                          }`}
+                          title="Reset description and price to auto-computed values from Choviar Details"
+                        >
+                          ↺ Auto
+                        </button>
+                      )}
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <span className="text-xs font-medium text-gray-600">Available</span>
+                        <div
+                          onClick={() => updateItem(idx, 'available', !item.available)}
+                          className={`w-10 h-6 rounded-full flex items-center transition-colors ${item.available ? 'bg-green-500' : 'bg-gray-300'}`}
+                        >
+                          <div className={`w-5 h-5 bg-white rounded-full shadow-sm transition-transform ${item.available ? 'translate-x-5' : 'translate-x-0.5'}`} />
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-medium text-gray-500 mb-1 block">Description</label>
+                    <textarea
+                      value={item.description || ''}
+                      onChange={e => updateItem(idx, 'description', e.target.value)}
+                      rows={2}
+                      placeholder={def.description || 'Auto-populated from Choviar Details…'}
+                      className="w-full text-sm border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-jts-red resize-none transition"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-3 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <label className="text-xs font-medium text-gray-500">Price (₹)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={item.price ?? 0}
+                        onChange={e => updateItem(idx, 'price', parseFloat(e.target.value) || 0)}
+                        className="w-24 text-sm font-bold border border-gray-200 rounded-lg px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-jts-red transition"
+                      />
+                      {comboDefaults.hasBase && Number(item.price) !== def.price && (
+                        <span className="text-xs text-gray-400">(Auto: ₹{def.price})</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </>
+        );
+      })()}
+
       {msg && (
         <div className={`rounded-xl px-4 py-3 text-sm font-medium ${msg.startsWith('✅') ? 'bg-green-50 text-green-700 border border-green-200' : 'bg-red-50 text-red-700 border border-red-200'}`}>
           {msg}
         </div>
       )}
-
-      <button onClick={addLunchItem} className="w-full py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-600 font-bold rounded-xl transition text-sm border border-gray-300 border-dashed mb-1">
-        + Add Another Lunch Item
-      </button>
 
       <button
         onClick={handleSave}
@@ -1374,15 +1894,179 @@ function MenuTab({ password, currentMenu, currentMetadata, onMenuSaved }) {
           <span>MAKE LIVE FOR TOMORROW ({tomorrowLabel})</span>
         </button>
       </div>
+
+      {/* Menu History Modal (Last 1 Year + Date Selector + Search) */}
+      {showHistoryModal && (() => {
+        const q = historySearch.trim().toLowerCase();
+        const filteredHistory = menuHistory.filter(h => {
+          if (historyDateFilter && h.dateKey !== historyDateFilter) return false;
+          if (!q) return true;
+          const l = h.lunch || {};
+          const cItems = h.choviar?.items || [];
+          const haystack = [
+            h.date,
+            l.sabji, l.dal, l.rice, l.farsan, l.sweet, l.breadType,
+            ...(l.items || []).map(i => i.name),
+            ...cItems.map(i => i.name)
+          ].filter(Boolean).join(' ').toLowerCase();
+          return haystack.includes(q);
+        });
+
+        return (
+          <div className="fixed inset-0 z-50 bg-black/40 flex items-end sm:items-center justify-center p-4" onClick={() => setShowHistoryModal(false)}>
+            <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg max-h-[85vh] flex flex-col" onClick={e => e.stopPropagation()}>
+              <div className="p-4 border-b border-gray-100 flex items-center justify-between shrink-0">
+                <div>
+                  <h3 className="font-bold text-gray-900 text-base">📜 Menu History (Last 1 Year)</h3>
+                  <p className="text-xs text-gray-500">Pick a date or search any dish to view &amp; load past menus with prices</p>
+                </div>
+                <button type="button" onClick={() => setShowHistoryModal(false)} className="p-2 hover:bg-gray-100 rounded-xl text-gray-500">✕</button>
+              </div>
+
+              {/* Date Selector + Dish Search */}
+              <div className="p-4 border-b border-gray-100 bg-gray-50/70 space-y-2.5 shrink-0">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wide block mb-1">Select Date</label>
+                    <input
+                      type="date"
+                      value={historyDateFilter}
+                      onChange={e => setHistoryDateFilter(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-gray-200 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-jts-red"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wide block mb-1">Search Dish</label>
+                    <input
+                      type="text"
+                      value={historySearch}
+                      onChange={e => setHistorySearch(e.target.value)}
+                      placeholder="e.g. Bhindi, Kadhi, Uttapam…"
+                      className="w-full px-3 py-1.5 border border-gray-200 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-jts-red"
+                    />
+                  </div>
+                </div>
+                {(historyDateFilter || historySearch) && (
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-gray-500">Showing {filteredHistory.length} saved menu{filteredHistory.length === 1 ? '' : 's'}</span>
+                    <button
+                      type="button"
+                      onClick={() => { setHistoryDateFilter(''); setHistorySearch(''); }}
+                      className="text-jts-red font-bold hover:underline"
+                    >
+                      Clear Filters
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* History List */}
+              <div className="p-4 overflow-y-auto space-y-3 flex-1">
+                {loadingHistory ? (
+                  <p className="text-center text-sm text-gray-500 py-8 animate-pulse">Loading menu history…</p>
+                ) : filteredHistory.length === 0 ? (
+                  <div className="text-center py-10 text-gray-400">
+                    <p className="text-3xl mb-2">📅</p>
+                    <p className="text-sm font-semibold text-gray-600">
+                      {historyDateFilter
+                        ? `No saved menu found for ${formatInputToDate(historyDateFilter)}`
+                        : 'No saved menu history yet'}
+                    </p>
+                    <p className="text-xs text-gray-400 mt-1">
+                      Every time you Save or Make Live a menu, it will automatically be stored here.
+                    </p>
+                  </div>
+                ) : (
+                  filteredHistory.map((h) => {
+                    const l = h.lunch || {};
+                    const cItems = h.choviar?.items || [];
+                    return (
+                      <div key={h.dateKey} className="bg-gray-50 rounded-xl border border-gray-200 p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 border-b border-gray-200 pb-2">
+                          <span className="font-extrabold text-jts-navy text-sm">📅 {h.date}</span>
+                          <button
+                            type="button"
+                            onClick={() => applyFullDayFromHistory(h)}
+                            className="px-2.5 py-1 bg-jts-navy hover:opacity-90 text-white text-[11px] font-bold rounded-lg transition"
+                          >
+                            ⚡ Load Full Day
+                          </button>
+                        </div>
+
+                        {/* Lunch Details */}
+                        <div className="bg-white rounded-lg p-2.5 border border-gray-100 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-gray-700 uppercase">🍽️ Lunch</span>
+                            <button
+                              type="button"
+                              onClick={() => { applyLunchFromHistory(h); setShowHistoryModal(false); }}
+                              className="px-2 py-0.5 bg-red-50 hover:bg-red-100 text-jts-red border border-red-200 text-[11px] font-bold rounded-md transition"
+                            >
+                              Load Lunch
+                            </button>
+                          </div>
+                          {l.lunchClosed === 'Yes' ? (
+                            <p className="text-xs text-red-600 font-semibold">Closed</p>
+                          ) : (
+                            <>
+                              <p className="text-xs text-gray-800 font-medium">
+                                {[
+                                  l.breadType || 'Roti',
+                                  l.sabji && `Sabji: ${l.sabji}${l.sabjiPrice ? ` (+₹${l.sabjiPrice})` : ''}`,
+                                  l.dal && `Dal: ${l.dal}`,
+                                  l.rice && `Rice: ${l.rice}`,
+                                  l.farsanAvailable === 'Yes' && l.farsan && `Farsan: ${l.farsan}${l.farsanPrice ? ` (₹${l.farsanPrice})` : ''}`,
+                                  l.sweetAvailable === 'Yes' && l.sweet && `Sweet: ${l.sweet}${l.sweetPrice ? ` (₹${l.sweetPrice})` : ''}`
+                                ].filter(Boolean).join(' • ')}
+                              </p>
+                              {(l.items || []).length > 0 && (
+                                <p className="text-[11px] text-jts-red font-semibold">
+                                  {(l.items || []).map(i => `${i.name}: ₹${i.price}`).join(' • ')}
+                                </p>
+                              )}
+                            </>
+                          )}
+                        </div>
+
+                        {/* Choviar Details */}
+                        <div className="bg-white rounded-lg p-2.5 border border-gray-100 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-orange-800 uppercase">🌙 Choviar</span>
+                            {cItems.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => { applyChoviarFromHistory(h); setShowHistoryModal(false); }}
+                                className="px-2 py-0.5 bg-orange-50 hover:bg-orange-100 text-orange-800 border border-orange-200 text-[11px] font-bold rounded-md transition"
+                              >
+                                Load Choviar
+                              </button>
+                            )}
+                          </div>
+                          {h.choviar?.choviarClosed === 'Yes' ? (
+                            <p className="text-xs text-red-600 font-semibold">Closed</p>
+                          ) : cItems.length === 0 ? (
+                            <p className="text-xs text-gray-400 italic">No Choviar items</p>
+                          ) : (
+                            <p className="text-xs text-gray-800">
+                              {cItems.map(ci => `${ci.name}${ci.qty ? ` (${ci.qty})` : ''} – ₹${ci.price}`).join(' • ')}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
 
 // ─── Tab 2: Orders ─────────────────────────────────────────────────────────────
 function OrdersTab({ password, currentMetadata, currentMenu }) {
-  const now = new Date();
-  const defaultMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  
   const getDeliveryDate = () => {
     const d = new Date();
     if (d.getHours() >= 19) d.setDate(d.getDate() + 1);
@@ -1395,12 +2079,12 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
   const [orders, setOrders]       = useState([]);
   const [loading, setLoading]     = useState(false);
   const [error, setError]         = useState('');
-  const [filterMonth, setFilterMonth] = useState('');
   const [filterDate, setFilterDate]   = useState(defaultDate);
   const [modalOrder, setModalOrder]   = useState(null);
   const [showNewOrderModal, setShowNewOrderModal] = useState(false);
   const [assignments, setAssignments] = useState({});
   const [savingAssignments, setSavingAssignments] = useState(false);
+  const [cancellingOrderId, setCancellingOrderId] = useState(null);
   const [msg, setMsg] = useState('');
   const [collapsedSections, setCollapsedSections] = useState({
     'Lunch Orders': false,
@@ -1414,7 +2098,6 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
     setCollapsedSections(prev => ({ ...prev, [title]: !prev[title] }));
   };
 
-  const convertMonth = (m) => { if (!m) return undefined; const [y, mo] = m.split('-'); return `${mo}/${y}`; };
   const convertDate  = (d) => { if (!d) return undefined; const [y, mo, dd] = d.split('-'); return `${dd}/${mo}/${y}`; };
 
   const fetchOrders = useCallback(async () => {
@@ -1422,7 +2105,6 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
     try {
       const params = {};
       if (filterDate) params.date = convertDate(filterDate);
-      else if (filterMonth) params.month = convertMonth(filterMonth);
       const res = await getAdminOrders(params, password);
       const dataOrders = res.data.orders || [];
       setOrders(dataOrders);
@@ -1436,9 +2118,38 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
     } finally {
       setLoading(false);
     }
-  }, [password, filterMonth, filterDate]);
+  }, [password, filterDate]);
 
   useEffect(() => { fetchOrders(); }, [fetchOrders]);
+
+  const handleCancelOrder = async (order) => {
+    if (!order || !order.orderId) return;
+    const customerName = order.name || order.customer?.name || order.customerName || 'this customer';
+    const confirmed = window.confirm(
+      `Cancel order #${order.orderId} for ${customerName} (₹${order.grandTotal}) on ${order.date || convertDate(filterDate)}?\n\nThis will remove the order from Orders, Kitchen, Delivery, and Billing.`
+    );
+    if (!confirmed) return;
+
+    setCancellingOrderId(order.orderId);
+    setMsg('');
+    try {
+      await updateAdminOrder(
+        order.orderId,
+        { status: 'CANCELLED', cancelledReason: 'Cancelled by Admin' },
+        password
+      );
+      setOrders(prev => prev.map(o => o.orderId === order.orderId ? { ...o, status: 'CANCELLED' } : o));
+      if (modalOrder && modalOrder.orderId === order.orderId) {
+        setModalOrder(null);
+      }
+      setMsg(`✅ Order #${order.orderId} (${customerName}) cancelled.`);
+      setTimeout(() => setMsg(''), 4000);
+    } catch (err) {
+      setMsg(`❌ ${err.response?.data?.error || 'Failed to cancel order.'}`);
+    } finally {
+      setCancellingOrderId(null);
+    }
+  };
 
   const handleUpdateAssignment = (orderId, field, value) => {
     setAssignments(prev => ({ ...prev, [orderId]: { ...prev[orderId], [field]: value } }));
@@ -1468,7 +2179,7 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
       return;
     }
 
-    const targetDateStr = filterDate ? convertDate(filterDate) : (filterMonth ? convertMonth(filterMonth) : 'All');
+    const targetDateStr = filterDate ? convertDate(filterDate) : 'All';
     const safeDateStr = (targetDateStr || 'orders').replace(/\//g, '-');
     const isLunch = title.toLowerCase().includes('lunch');
     const sheetName = isLunch ? 'Lunch Orders' : 'Choviar Orders';
@@ -1570,7 +2281,7 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
     }
 
     setExportingGroup(title);
-    const targetDateStr = filterDate ? convertDate(filterDate) : (filterMonth ? convertMonth(filterMonth) : 'All');
+    const targetDateStr = filterDate ? convertDate(filterDate) : 'All';
     const totalPages = Math.max(1, Math.ceil(groupOrders.length / ORDERS_PER_IMAGE_PAGE));
 
     setImageExportData({
@@ -1635,27 +2346,27 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
     }, 200);
   };
 
-  // Analytics
-  const totalRevenue     = orders.reduce((s, o) => s + o.grandTotal, 0);
-  const totalTiffins     = orders.reduce((s, o) => s + o.items.reduce((a, i) => a + i.quantity, 0), 0);
+  const activeOrdersList = orders.filter(o => o.status !== 'CANCELLED');
+  const bulkOrders = activeOrdersList.filter(o => o.isBulk || o.category === 'Bulk Food');
+  const regularOrders = activeOrdersList.filter(o => !o.isBulk && o.category !== 'Bulk Food');
+  const lunchOrders = regularOrders.filter(o => (o.items || []).some(i => i.category !== 'Choviar'));
+  const choviarOrders = regularOrders.filter(o => (o.items || []).length > 0 && (o.items || []).every(i => i.category === 'Choviar'));
 
-  // Per-item breakdown
-  const itemCounts = {};
-  orders.forEach(o => o.items.forEach(i => {
-    itemCounts[i.name] = (itemCounts[i.name] || 0) + i.quantity;
-  }));
-
-  // Top selling item
-  let topSellingItem = { name: 'N/A', qty: 0 };
-  Object.entries(itemCounts).forEach(([name, qty]) => {
-    if (qty > topSellingItem.qty) {
-      topSellingItem = { name, qty };
-    }
-  });
+  const lunchRevenue   = lunchOrders.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0);
+  const choviarRevenue = choviarOrders.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0);
+  const bulkRevenue    = bulkOrders.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0);
+  const totalRevenue   = lunchRevenue + choviarRevenue + bulkRevenue;
 
   return (
     <div className="flex flex-col gap-4">
-      {modalOrder && <OrderModal order={modalOrder} onClose={() => setModalOrder(null)} />}
+      {modalOrder && (
+        <OrderModal
+          order={modalOrder}
+          onClose={() => setModalOrder(null)}
+          onCancelOrder={handleCancelOrder}
+          cancelling={cancellingOrderId === modalOrder.orderId}
+        />
+      )}
 
       {showNewOrderModal && (
         <AdminNewOrderModal
@@ -1669,7 +2380,6 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
             setTimeout(() => setMsg(''), 4000);
             if (orderDate) {
               setFilterDate(orderDate);
-              setFilterMonth('');
             } else {
               fetchOrders();
             }
@@ -1688,60 +2398,26 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
         </button>
       </div>
 
-      {/* Dashboard Insights */}
-      <div className="bg-gradient-to-br from-jts-navy to-gray-900 rounded-2xl p-4 text-white shadow-lg print-hide">
-        <h2 className="text-sm font-bold uppercase tracking-widest text-gray-400 mb-3">Dashboard Insights</h2>
-        <div className="grid grid-cols-2 gap-4">
-          <div>
-            <p className="text-xs text-gray-300 font-medium">Revenue (Filtered)</p>
-            <p className="text-2xl font-black text-jts-gold mt-0.5">₹{totalRevenue.toLocaleString('en-IN')}</p>
-          </div>
-          <div>
-            <p className="text-xs text-gray-300 font-medium">Top Selling Item</p>
-            <p className="text-lg font-black text-white mt-0.5 leading-tight">{topSellingItem.name}</p>
-            <p className="text-xs text-jts-red font-bold mt-0.5">{topSellingItem.qty} sold</p>
-          </div>
-        </div>
-      </div>
-
-      {/* Basic Stats */}
-      <div className="grid grid-cols-2 gap-3 print-hide">
-        <StatCard label="Total Orders" value={orders.length} />
-        <StatCard label="Total Tiffins" value={totalTiffins} color="text-jts-red" />
-      </div>
-
-      {/* Filters */}
-      <div className="bg-white rounded-xl border border-gray-100 p-3 flex flex-wrap gap-3">
-        <div className="flex-1 min-w-[140px]">
-          <label className="text-xs font-medium text-gray-600 block mb-1">Filter by Month</label>
-          <input
-            type="month" value={filterMonth}
-            onChange={e => { setFilterMonth(e.target.value); setFilterDate(''); }}
-            className="w-full px-2 py-1.5 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-jts-red transition"
-          />
-        </div>
-        <div className="flex-1 min-w-[140px]">
+      {/* Delivery Date & Refresh */}
+      <div className="bg-white rounded-xl border border-gray-100 p-4 flex flex-col gap-3 print-hide">
+        <div>
           <label className="text-xs font-medium text-gray-600 block mb-1">Delivery Date</label>
           <input
-            type="date" value={filterDate}
-            onChange={e => { setFilterDate(e.target.value); setFilterMonth(''); }}
-            className="w-full px-2 py-1.5 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-jts-red transition"
+            type="date"
+            value={filterDate}
+            onChange={e => setFilterDate(e.target.value)}
+            className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-jts-red transition"
           />
         </div>
-        <div className="flex items-end gap-2">
-          <button
-            onClick={fetchOrders}
-            className="px-3 py-1.5 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-medium transition"
-          >
-            ↻ Refresh
-          </button>
-          <button
-            onClick={() => { setFilterDate(''); setFilterMonth(defaultMonth); }}
-            className="px-3 py-1.5 text-xs text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-lg transition"
-          >
-            Clear
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={fetchOrders}
+          disabled={loading}
+          className={`w-full py-3 rounded-xl font-bold text-sm text-white transition
+            ${loading ? 'bg-red-300 cursor-not-allowed' : 'bg-jts-red hover:bg-jts-crimson'}`}
+        >
+          {loading ? 'Loading…' : '🔄 Refresh Order Details'}
+        </button>
       </div>
 
       {msg && (
@@ -1760,20 +2436,14 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
         </div>
       )}
 
-      {!loading && orders.length === 0 && !error && (
+      {!loading && activeOrdersList.length === 0 && !error && (
         <div className="text-center py-12 text-gray-400">
           <p className="text-3xl mb-2">📋</p>
           <p className="font-medium">No orders found</p>
         </div>
       )}
 
-      {!loading && orders.length > 0 && (() => {
-        const activeOrdersList = orders.filter(o => o.status !== 'CANCELLED');
-        const bulkOrders = activeOrdersList.filter(o => o.isBulk || o.category === 'Bulk Food');
-        const regularOrders = activeOrdersList.filter(o => !o.isBulk && o.category !== 'Bulk Food');
-        const lunchOrders = regularOrders.filter(o => o.items.some(i => i.category !== 'Choviar'));
-        const choviarOrders = regularOrders.filter(o => o.items.every(i => i.category === 'Choviar'));
-        
+      {!loading && activeOrdersList.length > 0 && (() => {
         const sortByRoute = (a, b) => {
           const rA = parseInt(a.routeOrder, 10) || 9999;
           const rB = parseInt(b.routeOrder, 10) || 9999;
@@ -1800,14 +2470,35 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
           if (groupOrders.length === 0) return null;
           const isCollapsed = collapsedSections[title] || false;
 
+          // Detect potential duplicates: multiple orders in the same meal group with same mobile number & same address
+          const getDupKey = (o) => {
+            const p = String(o.phone || '').replace(/\D/g, '');
+            const a = String(o.address || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            return p && a ? `${p}|${a}` : '';
+          };
+          const dupCounts = {};
+          groupOrders.forEach(o => {
+            const key = getDupKey(o);
+            if (key) dupCounts[key] = (dupCounts[key] || 0) + 1;
+          });
+          const duplicateOrdersCount = groupOrders.filter(o => {
+            const key = getDupKey(o);
+            return key && dupCounts[key] > 1;
+          }).length;
+
           return (
             <div className="flex flex-col gap-3 mt-4">
               <div 
                 className="flex items-center justify-between cursor-pointer p-3 bg-white hover:bg-gray-50 rounded-xl transition select-none border border-gray-200 shadow-sm border-l-4 border-l-jts-red"
                 onClick={() => toggleSection(title)}
               >
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="font-bold text-gray-800 text-lg uppercase tracking-wide">{title} ({groupOrders.length})</h3>
+                  {duplicateOrdersCount > 0 && (
+                    <span className="text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-full">
+                      ⚠️ {duplicateOrdersCount} Possible Duplicate{duplicateOrdersCount > 1 ? 's' : ''}
+                    </span>
+                  )}
                   <span className="text-xs font-semibold text-gray-500 bg-gray-100 px-2 py-0.5 rounded-md">
                     {isCollapsed ? 'Show' : 'Hide'}
                   </span>
@@ -1851,6 +2542,14 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
                   </button>
                 </div>
               </div>
+              {!isCollapsed && duplicateOrdersCount > 0 && (
+                <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2">
+                  <span className="text-base shrink-0">⚠️</span>
+                  <span>
+                    Multiple orders detected from the same mobile number &amp; address (highlighted below). Please verify before preparing and cancel if duplicate.
+                  </span>
+                </div>
+              )}
               {!isCollapsed && (
                 <div className="overflow-x-auto bg-white rounded-xl border border-gray-300 shadow-sm">
                   <table className="w-full text-sm text-left border-collapse">
@@ -1858,14 +2557,25 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
                     <tr>
                       <th className="border-r border-gray-300 px-2 py-2 text-center w-16">Seq</th>
                       <th className="border-r border-gray-300 px-3 py-2">Name</th>
-                      <th className="border-r border-gray-300 px-2 py-2 text-center w-16">Amt</th>
+                      <th className="border-r border-gray-300 px-2 py-2 text-center w-28">Driver</th>
                       <th className="border-r border-gray-300 px-3 py-2">Address</th>
-                      <th className="px-2 py-2 text-center w-28">Driver</th>
+                      <th className="border-r border-gray-300 px-2 py-2 text-center w-16">Amt</th>
+                      <th className="px-2 py-2 text-center w-16">Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {groupOrders.map(order => (
-                      <tr key={order.orderId} className="border-b border-gray-300 hover:bg-gray-50 transition">
+                    {groupOrders.map(order => {
+                      const dupKey = getDupKey(order);
+                      const isPossibleDuplicate = !!(dupKey && dupCounts[dupKey] > 1);
+                      return (
+                      <tr
+                        key={order.orderId}
+                        className={`border-b border-gray-300 transition ${
+                          isPossibleDuplicate
+                            ? 'bg-amber-50 hover:bg-amber-100/80 border-l-4 border-l-amber-500'
+                            : 'hover:bg-gray-50'
+                        }`}
+                      >
                         <td className="border-r border-gray-300 px-1 py-1 text-center align-middle">
                           <input
                             type="text"
@@ -1881,6 +2591,14 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
                             <div className="cursor-pointer min-w-0" onClick={() => setModalOrder(order)}>
                               <div className="font-bold text-gray-900 flex items-center gap-1.5 flex-wrap">
                                 <span>{order.name}</span>
+                                {isPossibleDuplicate && (
+                                  <span
+                                    title="Multiple orders found from the same mobile number & address"
+                                    className="text-[9px] bg-amber-200 text-amber-950 px-1.5 py-0.5 rounded font-extrabold uppercase tracking-wider border border-amber-400"
+                                  >
+                                    ⚠️ Duplicate?
+                                  </span>
+                                )}
                                 {order.zone === 'outside' && <span className="text-[9px] bg-amber-100 text-amber-800 px-1 py-0.5 rounded font-bold uppercase tracking-widest border border-amber-200">Out</span>}
                                 {order.isRecurring && <span className="text-[9px] bg-purple-100 text-purple-800 px-1 py-0.5 rounded font-bold uppercase border border-purple-200">R</span>}
                               </div>
@@ -1900,18 +2618,7 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
                             )}
                           </div>
                         </td>
-                        <td className="border-r border-gray-300 px-2 py-1 text-center align-middle font-bold text-gray-800">
-                          {order.grandTotal}
-                        </td>
-                        <td className="border-r border-gray-300 px-2 py-1 align-middle text-xs text-gray-700 leading-snug break-words">
-                          {order.address}
-                          {order.instructions && (
-                            <div className="mt-1 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded inline-block">
-                              📝 {order.instructions}
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-1 py-1 text-center align-middle">
+                        <td className="border-r border-gray-300 px-1 py-1 text-center align-middle">
                           <div className="flex flex-col gap-1 pl-1">
                             {['Dabbawala', 'Sagar'].map(driver => (
                               <label key={driver} className="flex items-center gap-1 cursor-pointer">
@@ -1928,8 +2635,31 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
                             ))}
                           </div>
                         </td>
+                        <td className="border-r border-gray-300 px-2 py-1 align-middle text-xs text-gray-700 leading-snug break-words">
+                          {order.address}
+                          {order.instructions && (
+                            <div className="mt-1 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded inline-block">
+                              📝 {order.instructions}
+                            </div>
+                          )}
+                        </td>
+                        <td className="border-r border-gray-300 px-2 py-1 text-center align-middle font-bold text-gray-800">
+                          {order.grandTotal}
+                        </td>
+                        <td className="px-1.5 py-1 text-center align-middle">
+                          <button
+                            type="button"
+                            disabled={cancellingOrderId === order.orderId}
+                            onClick={() => handleCancelOrder(order)}
+                            title={`Cancel order #${order.orderId}`}
+                            className="px-2 py-1 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-md text-[11px] font-bold transition disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {cancellingOrderId === order.orderId ? '…' : 'Cancel'}
+                          </button>
+                        </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1957,26 +2687,50 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
                       <div className="flex justify-between items-start gap-3">
                         <div className="flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-bold text-gray-900 text-sm">{order.customer?.name || order.customerName}</span>
+                            <span className="font-bold text-gray-900 text-sm">{order.name || order.customer?.name || order.customerName}</span>
                             <span className="text-xs font-mono text-gray-500">#{order.orderId}</span>
+                            {order.quoteId && <span className="text-[10px] font-mono bg-blue-50 text-blue-700 px-1.5 py-0.5 rounded font-bold">Quote #{order.quoteId}</span>}
                             <span className={`text-[10px] px-2 py-0.5 rounded font-bold ${order.paymentReceived ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-800'}`}>
                               {order.paymentReceived ? 'Paid' : 'Payment Pending'}
                             </span>
                           </div>
-                          <p className="text-xs text-gray-600 mt-0.5">📞 {order.customer?.phone || order.phone}</p>
-                          <p className="text-xs text-gray-700 mt-1">
-                            📍 {order.customer?.address || `${order.customer?.wingFlat ? order.customer?.wingFlat + ', ' : ''}${order.customer?.building ? order.customer?.building + ', ' : ''}${order.customer?.locality || ''}`}
-                          </p>
-                          <p className="text-xs text-amber-900 font-semibold mt-1.5 bg-amber-50 inline-block px-2 py-1 rounded border border-amber-200">
-                            📦 {order.itemsSummary || (order.items || []).map(i => `${i.item || i.name} x${i.quantity}`).join(', ')}
-                          </p>
+                          <p className="text-xs text-gray-600 mt-0.5">📞 {order.phone || order.customer?.phone}</p>
+                          {(order.address || order.customer?.address) && (
+                            <p className="text-xs text-gray-700 mt-1">
+                              📍 {order.address || order.customer?.address}
+                            </p>
+                          )}
+                          {order.persons && order.ratePerPerson !== undefined ? (
+                            <div className="mt-1.5 space-y-1">
+                              <span className="text-xs text-amber-950 font-bold bg-amber-100 inline-block px-2 py-0.5 rounded border border-amber-300">
+                                👥 {order.persons} persons × ₹{Number(order.ratePerPerson).toLocaleString('en-IN')}/person
+                              </span>
+                              <p className="text-xs text-amber-900 font-medium bg-amber-50 px-2 py-1 rounded border border-amber-200">
+                                🍽️ {(order.bulkMenuItems || (order.items || []).map(i => i.name || i.item)).join(', ')}
+                              </p>
+                            </div>
+                          ) : (
+                            <p className="text-xs text-amber-900 font-semibold mt-1.5 bg-amber-50 inline-block px-2 py-1 rounded border border-amber-200">
+                              📦 {order.itemsSummary || (order.items || []).map(i => `${i.item || i.name} x${i.quantity}`).join(', ')}
+                            </p>
+                          )}
                           {order.notes && (
                             <p className="text-xs text-gray-500 italic mt-1">Note: {order.notes}</p>
                           )}
                         </div>
-                        <div className="text-right flex-shrink-0">
-                          <span className="text-lg font-black text-jts-red">₹{order.grandTotal}</span>
-                          <p className="text-xs text-gray-400 mt-0.5">{order.paymentMode || 'Cash'}</p>
+                        <div className="text-right flex-shrink-0 flex flex-col items-end gap-1.5">
+                          <div>
+                            <span className="text-lg font-black text-jts-red">₹{order.grandTotal}</span>
+                            <p className="text-xs text-gray-400 mt-0.5">{order.paymentMode || 'Cash'}</p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={cancellingOrderId === order.orderId}
+                            onClick={() => handleCancelOrder(order)}
+                            className="px-2.5 py-1 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-md text-[11px] font-bold transition disabled:opacity-50"
+                          >
+                            {cancellingOrderId === order.orderId ? 'Cancelling…' : 'Cancel Order'}
+                          </button>
                         </div>
                       </div>
                     </div>
@@ -1989,6 +2743,45 @@ function OrdersTab({ password, currentMetadata, currentMenu }) {
           </div>
         );
       })()}
+
+      {/* Revenue Summary at Bottom */}
+      {!loading && filterDate && (
+        <div className="bg-gradient-to-br from-jts-navy to-gray-900 rounded-2xl p-4 text-white shadow-lg mt-2 print-hide">
+          <div className="flex items-center justify-between border-b border-white/10 pb-2.5 mb-3">
+            <h3 className="text-xs font-bold uppercase tracking-widest text-gray-300">
+              Revenue Summary
+            </h3>
+            <span className="text-xs font-bold bg-white/10 text-jts-gold px-2.5 py-0.5 rounded-full">
+              📅 {convertDate(filterDate)}
+            </span>
+          </div>
+          <div className="flex items-baseline justify-between mb-4">
+            <span className="text-xs text-gray-300 font-medium">Total Revenue</span>
+            <span className="text-2xl font-black text-jts-gold">
+              ₹{totalRevenue.toLocaleString('en-IN')}
+            </span>
+          </div>
+          <div className={`grid ${bulkOrders.length > 0 ? 'grid-cols-3' : 'grid-cols-2'} gap-3`}>
+            <div className="bg-white/10 rounded-xl p-3">
+              <p className="text-[11px] text-gray-300 font-medium">🍽️ Lunch</p>
+              <p className="text-lg font-black text-white mt-0.5">₹{lunchRevenue.toLocaleString('en-IN')}</p>
+              <p className="text-[10px] text-gray-400 mt-0.5">{lunchOrders.length} {lunchOrders.length === 1 ? 'order' : 'orders'}</p>
+            </div>
+            <div className="bg-white/10 rounded-xl p-3">
+              <p className="text-[11px] text-gray-300 font-medium">🌙 Choviar</p>
+              <p className="text-lg font-black text-white mt-0.5">₹{choviarRevenue.toLocaleString('en-IN')}</p>
+              <p className="text-[10px] text-gray-400 mt-0.5">{choviarOrders.length} {choviarOrders.length === 1 ? 'order' : 'orders'}</p>
+            </div>
+            {bulkOrders.length > 0 && (
+              <div className="bg-white/10 rounded-xl p-3">
+                <p className="text-[11px] text-gray-300 font-medium">🍲 Bulk Food</p>
+                <p className="text-lg font-black text-white mt-0.5">₹{bulkRevenue.toLocaleString('en-IN')}</p>
+                <p className="text-[10px] text-gray-400 mt-0.5">{bulkOrders.length} {bulkOrders.length === 1 ? 'order' : 'orders'}</p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Hidden Orders Template for Image Capturing */}
       {imageExportData && (
@@ -2269,6 +3062,11 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
   };
 
   const breadType = summary?.breadType || summary?.metadata?.breadType || currentMetadata?.breadType || 'Roti';
+  const sabjiName = (summary?.metadata?.sabji || currentMetadata?.sabji || '').trim();
+  const dalName = (summary?.metadata?.dal || currentMetadata?.dal || '').trim();
+  const riceName = (summary?.metadata?.rice || currentMetadata?.rice || '').trim();
+  const sweetName = (summary?.metadata?.sweet || currentMetadata?.sweet || '').trim();
+  const farsanName = (summary?.metadata?.farsan || currentMetadata?.farsan || '').trim();
   const breadGrandTotal = summary?.grandTotals?.[breadType] ??
     Object.entries(summary?.packetSummary?.Bread || {}).reduce((sum, [size, count]) => sum + (Number(size) * Number(count)), 0);
 
@@ -2306,6 +3104,81 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
     ? summary.outsideOrders
     : (summary?.kitchenOrders || []).filter(o => o.zone === 'outside');
 
+  const handleDownloadLunchXls = () => {
+    if (!summary?.kitchenOrders || summary.kitchenOrders.length === 0) {
+      alert('No lunch orders to export for this date.');
+      return;
+    }
+
+    const gt = summary.grandTotals || {};
+    const cols = [
+      { key: 'sr', label: 'SR' },
+      { key: 'name', label: 'Name' },
+      { key: 'locality', label: 'Locality' },
+      ...(gt.Tiffins > 0 ? [{ key: 'Tiffins', label: 'Tiffins' }] : []),
+      { key: 'bread', label: breadType },
+      ...(gt.Thepla > 0 ? [{ key: 'Thepla', label: 'Thepla' }] : []),
+      { key: 'Sabji', label: 'Sabji' },
+      { key: 'Dal', label: 'Dal' },
+      { key: 'Rice', label: 'Rice' },
+      ...(gt.Namkeen > 0 ? [{ key: 'Namkeen', label: 'Namkeen' }] : []),
+      ...(gt.Salad > 0 ? [{ key: 'Salad', label: 'Salad' }] : []),
+      ...(gt.Sweet > 0 ? [{ key: 'Sweet', label: 'Sweet' }] : []),
+      ...(gt.Farsan > 0 ? [{ key: 'Farsan', label: 'Farsan' }] : [])
+    ];
+
+    const headers = cols.map(c => c.label);
+    const dataRows = summary.kitchenOrders.map(order => cols.map(c => {
+      switch (c.key) {
+        case 'sr': return order.serialNumber || '';
+        case 'name': return order.name || '';
+        case 'locality': return order.locality || '';
+        case 'Tiffins': return order.Tiffins || '';
+        case 'bread': return order[breadType] || order.Bread || order.RotiStr || order.Roti || order.Paratha || order.Puri || '';
+        case 'Thepla': return order.Thepla || '';
+        case 'Sabji': return order.SabjiStr || order.Sabji || '';
+        case 'Dal': return order.DalStr || order.Dal || '';
+        case 'Rice': return order.RiceStr || order.Rice || '';
+        case 'Namkeen': return order.Namkeen || '';
+        case 'Salad': return order.Salad || '';
+        case 'Sweet': return order.Sweet || '';
+        case 'Farsan': return order.Farsan || '';
+        default: return '';
+      }
+    }));
+
+    const totalRow = cols.map(c => {
+      switch (c.key) {
+        case 'sr': return 'TOTAL';
+        case 'name': return `${summary.orderCount} orders`;
+        case 'locality': return '';
+        case 'Tiffins': return gt.Tiffins || 0;
+        case 'bread': return breadGrandTotal || 0;
+        case 'Thepla': return gt.Thepla || 0;
+        case 'Sabji': return gt.Sabji ?? 0;
+        case 'Dal': return gt.Dal ?? 0;
+        case 'Rice': return gt.Rice ?? 0;
+        case 'Namkeen': return gt.Namkeen || 0;
+        case 'Salad': return gt.Salad || 0;
+        case 'Sweet': return gt.Sweet || 0;
+        case 'Farsan': return gt.Farsan || 0;
+        default: return '';
+      }
+    });
+
+    const allRows = [headers, ...dataRows, totalRow];
+    const ws = XLSX.utils.aoa_to_sheet(allRows);
+    ws['!cols'] = cols.map((c, colIdx) => {
+      const maxLen = allRows.reduce((max, row) => Math.max(max, String(row[colIdx] ?? '').length), c.label.length);
+      return { wch: Math.max(5, maxLen + 2) };
+    });
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Kitchen Lunch');
+    const safeDate = (convertDate(kitchenDate) || 'lunch').replace(/\//g, '-');
+    XLSX.writeFile(wb, `JTS_Kitchen_Lunch_${safeDate}.xlsx`);
+  };
+
   return (
     <div className="flex flex-col gap-4">
       <div className="bg-white rounded-xl border border-gray-100 p-4 flex flex-col gap-3 print:hidden">
@@ -2332,19 +3205,28 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
 
       {summary && (
         <>
-          <div className="bg-white rounded-xl border border-gray-100 p-4">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="font-bold text-gray-800 text-sm">
-                🍱 {convertDate(kitchenDate)} {printMode === 'lunch' ? '— Lunch' : printMode === 'choviar' ? '— Choviar' : printMode === 'outside' ? '— Outside Lunch' : ''}
+          <div className="bg-white rounded-xl border border-gray-100 p-4 print:p-0 print:border-0 print:rounded-none">
+            <div className="flex items-center justify-between mb-4 print:mb-1.5">
+              <h3 className="font-bold text-gray-800 text-sm print:text-xs">
+                🍱 {convertDate(kitchenDate)} {printMode === 'lunch' ? `— Lunch (${summary.orderCount})` : printMode === 'choviar' ? `— Choviar (${summary.choviarOrderCount})` : printMode === 'outside' ? `— Outside Lunch (${outsideLunchOrders.length})` : ''}
               </h3>
-              <div className="flex items-center gap-2 print:hidden">
+              <div className="flex items-center gap-2 flex-wrap print:hidden">
                 {summary.orderCount > 0 && (
-                  <button
-                    onClick={() => setPrintMode('lunch')}
-                    className="bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition"
-                  >
-                    🖨️ Print Lunch
-                  </button>
+                  <>
+                    <button
+                      onClick={() => setPrintMode('lunch')}
+                      className="bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition"
+                    >
+                      🖨️ Print Lunch
+                    </button>
+                    <button
+                      onClick={handleDownloadLunchXls}
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition shadow-sm"
+                      title="Download Lunch Kitchen sheet as Excel (.xlsx)"
+                    >
+                      📊 Download XLS
+                    </button>
+                  </>
                 )}
                 {outsideLunchOrders.length > 0 && (
                   <button
@@ -2368,12 +3250,12 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
             {summary.orderCount === 0 && (!summary.choviarOrderCount) ? (
               <p className="text-sm text-gray-400 text-center py-4">No orders for this date</p>
             ) : (
-              <div className="flex flex-col gap-10">
+              <div className="flex flex-col gap-10 print:gap-2">
                 {/* LUNCH SECTION */}
                 {summary.orderCount > 0 && (
                   <div className={printMode === 'choviar' || printMode === 'outside' ? 'print:hidden' : ''}>
                     <div 
-                      className="flex items-center justify-between border-b-2 border-gray-200 pb-2 mb-4 cursor-pointer hover:bg-gray-50 p-2 rounded-xl transition select-none"
+                      className="flex items-center justify-between border-b-2 border-gray-200 pb-2 mb-4 cursor-pointer hover:bg-gray-50 p-2 rounded-xl transition select-none print:hidden"
                       onClick={() => toggleSection('lunch')}
                     >
                       <div className="flex items-center gap-2">
@@ -2383,12 +3265,19 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                         </span>
                         <span className="text-sm font-bold text-gray-400 print:hidden">{collapsedSections.lunch ? '▼' : '▲'}</span>
                       </div>
-                      <div className="flex items-center gap-2 print:hidden" onClick={e => e.stopPropagation()}>
+                      <div className="flex items-center gap-2 flex-wrap print:hidden" onClick={e => e.stopPropagation()}>
                         <button
                           onClick={() => setPrintMode('lunch')}
                           className="bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition"
                         >
                           🖨️ Print Lunch
+                        </button>
+                        <button
+                          onClick={handleDownloadLunchXls}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition shadow-sm"
+                          title="Download Lunch Kitchen sheet as Excel (.xlsx)"
+                        >
+                          📊 Download XLS
                         </button>
                         {outsideLunchOrders.length > 0 && (
                           <button
@@ -2414,21 +3303,24 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                 <h4 className="text-sm font-bold text-gray-800 border-b pb-2 mb-3 print:hidden">🔢 Grand Totals (Bulk Quantities)</h4>
                 <div className="grid grid-cols-3 gap-3 mb-6 print:hidden">
                   {[
-                    { label: 'Tiffins', val: summary.grandTotals?.Tiffins },
+                    { label: 'Orders', val: summary.orderCount },
                     { label: 'Roti', val: summary.grandTotals?.Roti },
                     { label: 'Paratha', val: summary.grandTotals?.Paratha },
                     { label: 'Puri', val: summary.grandTotals?.Puri },
                     { label: 'Thepla', val: summary.grandTotals?.Thepla },
-                    { label: 'Sabji', val: summary.grandTotals?.Sabji },
-                    { label: 'Dal', val: summary.grandTotals?.Dal },
-                    { label: 'Rice', val: summary.grandTotals?.Rice },
+                    { label: 'Sabji', sublabel: sabjiName, val: summary.grandTotals?.Sabji },
+                    { label: 'Dal', sublabel: dalName, val: summary.grandTotals?.Dal },
+                    { label: 'Rice', sublabel: riceName, val: summary.grandTotals?.Rice },
                     { label: 'Namkeen', val: summary.grandTotals?.Namkeen },
                     { label: 'Salad', val: summary.grandTotals?.Salad },
-                    { label: 'Sweet', val: summary.grandTotals?.Sweet },
-                    { label: 'Farsan', val: summary.grandTotals?.Farsan },
+                    { label: 'Sweet', sublabel: sweetName, val: summary.grandTotals?.Sweet },
+                    { label: 'Farsan', sublabel: farsanName, val: summary.grandTotals?.Farsan },
                   ].filter(stat => stat.val > 0).map(stat => (
                     <div key={stat.label} className="bg-red-50 rounded-lg p-3 text-center border border-red-100">
                       <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">{stat.label}</p>
+                      {stat.sublabel && (
+                        <p className="text-[11px] font-semibold text-gray-600 mt-0.5 leading-tight">{stat.sublabel}</p>
+                      )}
                       <p className="text-2xl font-black text-jts-red mt-1">{stat.val || 0}</p>
                     </div>
                   ))}
@@ -2533,13 +3425,13 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
 
                 {/* Orders Table */}
                 {summary.kitchenOrders && summary.kitchenOrders.length > 0 && (
-                  <div className="w-full overflow-x-auto">
-                    <table className="w-full text-left text-xs leading-tight">
+                  <div className="w-full overflow-x-auto print:w-auto print:overflow-visible">
+                    <table className="w-full text-left text-xs leading-tight print:w-auto kitchen-lunch-print-table">
                       <thead>
                         <tr className="bg-gray-50 text-gray-500 text-[9px] uppercase tracking-tighter">
-                          <th className="py-1.5 px-1 rounded-l-lg font-bold">SR NO</th>
-                          <th className="py-1.5 px-1 font-bold">Name</th>
-                          <th className="py-1.5 px-1 font-bold">Locality</th>
+                          <th className="py-1.5 px-1 rounded-l-lg font-bold text-center col-sr">SR</th>
+                          <th className="py-1.5 px-1 font-bold col-name">Name</th>
+                          <th className="py-1.5 px-1 font-bold col-locality">Locality</th>
                           {summary.grandTotals?.Tiffins > 0 && <th className="py-1.5 px-1 text-center font-bold">Tiffins</th>}
                           <th className="py-1.5 px-1 text-center font-bold">{breadType}</th>
                           {summary.grandTotals?.Thepla > 0 && <th className="py-1.5 px-1 text-center font-bold">Thepla</th>}
@@ -2555,11 +3447,11 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                       <tbody className="divide-y divide-gray-100">
                         {summary.kitchenOrders.map((order, i) => (
                           <tr key={order.orderId || i} className={`hover:bg-gray-50 transition ${order.zone === 'outside' ? 'bg-orange-50/50' : ''}`}>
-                            <td className="py-2 px-1 font-bold text-gray-800">#{order.serialNumber || '-'}</td>
-                            <td className="py-2 px-1 text-gray-800 font-bold whitespace-normal min-w-[100px] leading-snug">
+                            <td className="py-2 px-1 font-bold text-gray-800 text-center col-sr">{order.serialNumber || '-'}</td>
+                            <td className="py-2 px-1 text-gray-800 font-bold whitespace-normal min-w-[100px] leading-snug print:min-w-0 col-name">
                               {order.name}
                             </td>
-                            <td className="py-2 px-1 text-gray-600 text-[10px] whitespace-normal min-w-[80px] leading-snug">{order.locality || '-'}</td>
+                            <td className="py-2 px-1 text-gray-600 text-[10px] whitespace-normal min-w-[80px] leading-snug print:min-w-0 col-locality">{order.locality || '-'}</td>
                             {summary.grandTotals?.Tiffins > 0 && <td className="py-2 px-1 text-center text-gray-800 font-bold">{order.Tiffins || '-'}</td>}
                             <td className="py-2 px-1 text-center text-gray-800 font-bold">{order[breadType] || order.Bread || order.RotiStr || order.Roti || order.Paratha || order.Puri || '-'}</td>
                             {summary.grandTotals?.Thepla > 0 && <td className="py-2 px-1 text-center text-gray-800 font-bold">{order.Thepla || '-'}</td>}
@@ -2575,9 +3467,9 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                       </tbody>
                       <tfoot>
                         <tr className="bg-gray-50 text-gray-500 text-[9px] uppercase tracking-tighter border-t-2 border-gray-300">
-                          <th className="py-1.5 px-1 rounded-l-lg font-bold">SR NO</th>
-                          <th className="py-1.5 px-1 font-bold">Name</th>
-                          <th className="py-1.5 px-1 font-bold">Locality</th>
+                          <th className="py-1.5 px-1 rounded-l-lg font-bold text-center col-sr">SR</th>
+                          <th className="py-1.5 px-1 font-bold col-name">Name</th>
+                          <th className="py-1.5 px-1 font-bold col-locality">Locality</th>
                           {summary.grandTotals?.Tiffins > 0 && <th className="py-1.5 px-1 text-center font-bold">Tiffins</th>}
                           <th className="py-1.5 px-1 text-center font-bold">{breadType}</th>
                           {summary.grandTotals?.Thepla > 0 && <th className="py-1.5 px-1 text-center font-bold">Thepla</th>}
@@ -3740,7 +4632,7 @@ function CustomersTab({ password }) {
   );
 }
 
-// ─── Tab: Bulk Food Logging ───────────────────────────────────────────────────
+// ─── Tab: Bulk Food Quotations & Billing ─────────────────────────────────────
 function BulkFoodTab({ password, onSwitchToBilling }) {
   const getTomorrowDate = () => {
     const d = new Date();
@@ -3750,29 +4642,101 @@ function BulkFoodTab({ password, onSwitchToBilling }) {
     return local.toISOString().split('T')[0];
   };
 
+  // List state
+  const [quotations, setQuotations] = useState([]);
+  const [loadingList, setLoadingList] = useState(false);
+  const [expandedQuoteId, setExpandedQuoteId] = useState(null);
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'QUOTED' | 'CONVERTED'
+
+  // View state: 'list' or 'form'
+  const [viewMode, setViewMode] = useState('list');
+  const [editingQuoteId, setEditingQuoteId] = useState(null);
+
+  // Form state
   const [date, setDate] = useState(getTomorrowDate());
   const [selectedCustomer, setSelectedCustomer] = useState(null);
   const [selectedAddressIndex, setSelectedAddressIndex] = useState(0);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [promptQuery, setPromptQuery] = useState('');
-
-  // Up to 20 food items
-  const [items, setItems] = useState([
-    { id: 1, item: '', quantity: 1, price: '' }
-  ]);
-
-  const [paymentMode, setPaymentMode] = useState('Cash');
-  const [paymentStatus, setPaymentStatus] = useState('Pending');
+  const [items, setItems] = useState([{ id: 1, name: '' }]);
+  const [persons, setPersons] = useState('');
+  const [ratePerPerson, setRatePerPerson] = useState('');
   const [notes, setNotes] = useState('');
+
+  // Action feedback state
   const [submitting, setSubmitting] = useState(false);
+  const [convertingId, setConvertingId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
   const [error, setError] = useState('');
-  const [createdOrder, setCreatedOrder] = useState(null);
+  const [bannerMsg, setBannerMsg] = useState('');
+
+  const fetchQuotations = useCallback(async () => {
+    setLoadingList(true);
+    try {
+      const res = await getBulkQuotations(password);
+      setQuotations(res.data?.quotations || []);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to load bulk food quotations.');
+    } finally {
+      setLoadingList(false);
+    }
+  }, [password]);
+
+  useEffect(() => {
+    fetchQuotations();
+  }, [fetchQuotations]);
+
+  const resetForm = () => {
+    setEditingQuoteId(null);
+    setDate(getTomorrowDate());
+    setSelectedCustomer(null);
+    setSelectedAddressIndex(0);
+    setItems([{ id: Date.now(), name: '' }]);
+    setPersons('');
+    setRatePerPerson('');
+    setNotes('');
+    setError('');
+  };
+
+  const openNewQuoteForm = () => {
+    resetForm();
+    setBannerMsg('');
+    setViewMode('form');
+  };
+
+  const openEditQuoteForm = (quote) => {
+    setEditingQuoteId(quote.quoteId);
+    setDate(formatDateToInput(quote.date) || getTomorrowDate());
+    const c = quote.customer || {};
+    setSelectedCustomer({
+      name: c.name || '',
+      phone: c.phone || '',
+      address: c.address || '',
+      wingFlat: c.wingFlat || '',
+      building: c.building || '',
+      street: c.street || '',
+      landmark: c.landmark || '',
+      locality: c.locality || '',
+      pincode: c.pincode || '',
+      addresses: c.address ? [{ ...c, id: 'quote_addr', isDefault: true }] : []
+    });
+    setSelectedAddressIndex(0);
+    const quoteItems = Array.isArray(quote.items) && quote.items.length > 0
+      ? quote.items.map((it, idx) => ({ id: Date.now() + idx, name: typeof it === 'string' ? it : (it?.name || it?.item || '') }))
+      : [{ id: Date.now(), name: '' }];
+    setItems(quoteItems);
+    setPersons(String(quote.persons || ''));
+    setRatePerPerson(String(quote.ratePerPerson ?? ''));
+    setNotes(quote.notes || '');
+    setError('');
+    setBannerMsg('');
+    setViewMode('form');
+  };
 
   const handleSelectCustomer = (cust) => {
     setSelectedCustomer(cust);
     setSelectedAddressIndex(0);
     setError('');
-    setCreatedOrder(null);
   };
 
   const handleClearCustomer = () => {
@@ -3780,20 +4744,17 @@ function BulkFoodTab({ password, onSwitchToBilling }) {
     setSelectedAddressIndex(0);
   };
 
-  const handleItemChange = (index, field, value) => {
+  const handleItemChange = (index, value) => {
     setItems(prev => {
       const copy = [...prev];
-      copy[index] = { ...copy[index], [field]: value };
+      copy[index] = { ...copy[index], name: value };
       return copy;
     });
   };
 
   const handleAddRow = () => {
     if (items.length >= 20) return;
-    setItems(prev => [
-      ...prev,
-      { id: Date.now(), item: '', quantity: 1, price: '' }
-    ]);
+    setItems(prev => [...prev, { id: Date.now() + Math.random(), name: '' }]);
   };
 
   const handleRemoveRow = (index) => {
@@ -3801,55 +4762,40 @@ function BulkFoodTab({ password, onSwitchToBilling }) {
     setItems(prev => prev.filter((_, i) => i !== index));
   };
 
-  const totalAmount = items.reduce((sum, i) => {
-    const q = Number(i.quantity) || 0;
-    const p = Number(i.price) || 0;
-    return sum + (q * p);
-  }, 0);
+  const parsedPersons = Number(persons) || 0;
+  const parsedRate = Number(ratePerPerson) || 0;
+  const totalRate = Math.round(parsedPersons * parsedRate);
 
-  const totalQuantity = items.reduce((sum, i) => sum + (Number(i.quantity) || 0), 0);
-
-  const handleSubmitBulkOrder = async (e) => {
+  const handleSubmitQuotation = async (e) => {
     e.preventDefault();
     setError('');
-    setCreatedOrder(null);
+    setBannerMsg('');
 
     if (!selectedCustomer) {
       setError('Please select or add a customer first.');
       return;
     }
     if (!date) {
-      setError('Please pick a valid delivery / function date.');
+      setError('Please pick a valid event / delivery date.');
       return;
     }
-
-    const validItems = items.filter(i => (i.item || '').trim().length > 0);
-    if (validItems.length === 0) {
-      setError('Please enter at least one food item with quantity and price.');
+    const cleanItems = items.map(i => (i.name || '').trim()).filter(Boolean);
+    if (cleanItems.length === 0) {
+      setError('Please enter at least one menu item.');
       return;
     }
-    if (validItems.length > 20) {
-      setError('A maximum of 20 items can be added per bulk order.');
+    if (parsedPersons < 1) {
+      setError('Number of persons must be at least 1.');
       return;
     }
-
-    for (let i = 0; i < validItems.length; i++) {
-      const it = validItems[i];
-      if (Number(it.quantity) <= 0) {
-        setError(`Quantity for "${it.item}" must be greater than 0.`);
-        return;
-      }
-      if (Number(it.price) < 0 || isNaN(Number(it.price))) {
-        setError(`Please enter a valid price for "${it.item}".`);
-        return;
-      }
+    if (ratePerPerson === '' || isNaN(parsedRate) || parsedRate < 0) {
+      setError('Please enter a valid per-person rate.');
+      return;
     }
 
     setSubmitting(true);
     try {
-      const [year, month, day] = date.split('-');
-      const formattedDate = `${day}/${month}/${year}`;
-
+      const formattedDate = formatInputToDate(date);
       const addrList = selectedCustomer.addresses || [];
       const chosenAddr = addrList[selectedAddressIndex] || addrList[0] || selectedCustomer;
 
@@ -3864,85 +4810,138 @@ function BulkFoodTab({ password, onSwitchToBilling }) {
           landmark: chosenAddr.landmark || selectedCustomer.landmark || '',
           locality: chosenAddr.locality || selectedCustomer.locality || '',
           pincode: chosenAddr.pincode || selectedCustomer.pincode || '',
-          address: chosenAddr.address || selectedCustomer.address || '',
-          instructions: chosenAddr.instructions || selectedCustomer.instructions || ''
+          address: chosenAddr.address || selectedCustomer.address || ''
         },
-        items: validItems.map(i => ({
-          item: i.item.trim(),
-          quantity: Number(i.quantity),
-          price: Number(i.price)
-        })),
-        paymentMode,
-        paymentStatus,
+        items: cleanItems,
+        persons: parsedPersons,
+        ratePerPerson: parsedRate,
         notes: notes.trim()
       };
 
-      const res = await createAdminBulkOrder(payload, password);
-      if (res.data?.success) {
-        setCreatedOrder(res.data.order);
-        setItems([{ id: Date.now(), item: '', quantity: 1, price: '' }]);
-        setNotes('');
+      const res = editingQuoteId
+        ? await updateBulkQuotation(editingQuoteId, payload, password)
+        : await createBulkQuotation(payload, password);
+
+      if (res.data?.success && res.data?.quotation) {
+        const saved = res.data.quotation;
+        await fetchQuotations();
+        setExpandedQuoteId(saved.quoteId);
+        setViewMode('list');
+        setBannerMsg(
+          editingQuoteId
+            ? `✅ Quotation #${saved.quoteId} updated! You can now re-share the PDF on WhatsApp.`
+            : `✅ Quotation #${saved.quoteId} created! Share the PDF on WhatsApp or convert to billing when confirmed.`
+        );
+        resetForm();
       } else {
-        setError(res.data?.error || 'Failed to log bulk order.');
+        setError(res.data?.error || 'Failed to save quotation.');
       }
     } catch (err) {
-      setError(err.response?.data?.error || err.message || 'Error logging bulk order.');
+      setError(err.response?.data?.error || err.message || 'Error saving quotation.');
     } finally {
       setSubmitting(false);
     }
   };
 
+  const handleShareQuote = async (quote) => {
+    try {
+      const result = await shareQuotationOnWhatsApp(quote);
+      if (result?.mode === 'download_and_wa') {
+        setBannerMsg(`📄 Downloaded ${result.fileName} and opened WhatsApp chat — attach the PDF and hit Send!`);
+      }
+    } catch (err) {
+      alert('Failed to generate or share quotation PDF: ' + (err.message || 'Unknown error'));
+    }
+  };
+
+  const handleConvertQuote = async (quote) => {
+    const confirmed = window.confirm(
+      `Convert Quotation #${quote.quoteId} for ${quote.customer?.name || 'Customer'} (${quote.date}, ₹${(quote.grandTotal || 0).toLocaleString('en-IN')}) into an active Billing & Bulk Food Order?`
+    );
+    if (!confirmed) return;
+
+    setConvertingId(quote.quoteId);
+    setError('');
+    setBannerMsg('');
+    try {
+      const res = await convertBulkQuotation(quote.quoteId, password);
+      if (res.data?.success) {
+        await fetchQuotations();
+        setExpandedQuoteId(quote.quoteId);
+        setBannerMsg(`✅ Converted to Billing Order #${res.data.orderId}! It is now visible in Billing and Orders.`);
+      } else {
+        setError(res.data?.error || 'Failed to convert quotation.');
+      }
+    } catch (err) {
+      setError(err.response?.data?.error || err.message || 'Failed to convert quotation.');
+    } finally {
+      setConvertingId(null);
+    }
+  };
+
+  const handleDeleteQuote = async (quote) => {
+    const confirmed = window.confirm(
+      `Delete quotation #${quote.quoteId} for ${quote.customer?.name || 'Customer'} (${quote.date})?`
+    );
+    if (!confirmed) return;
+
+    setDeletingId(quote.quoteId);
+    setError('');
+    try {
+      await deleteBulkQuotation(quote.quoteId, password);
+      setQuotations(prev => prev.filter(q => q.quoteId !== quote.quoteId));
+      if (expandedQuoteId === quote.quoteId) setExpandedQuoteId(null);
+      setBannerMsg(`🗑️ Quotation #${quote.quoteId} deleted.`);
+    } catch (err) {
+      setError(err.response?.data?.error || err.message || 'Failed to delete quotation.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const filteredQuotations = quotations.filter(q => {
+    if (statusFilter === 'all') return true;
+    return q.status === statusFilter;
+  });
+
+  const quotedCount = quotations.filter(q => q.status !== 'CONVERTED').length;
+  const convertedCount = quotations.filter(q => q.status === 'CONVERTED').length;
+
   return (
     <div className="flex flex-col gap-4">
       {/* Header card */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5">
-        <h2 className="text-base font-bold text-gray-900 flex items-center gap-2 mb-1">
-          <span>🍲</span> Bulk Food Order Logging
-        </h2>
-        <p className="text-xs text-gray-500">
-          Log catering, events, and large quantity orders. Orders automatically show in the <strong>Billing</strong> section.
-        </p>
+      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold text-gray-900 flex items-center gap-2">
+            <span>🍲</span> Bulk Food Quotations &amp; Orders
+          </h2>
+          <p className="text-xs text-gray-500 mt-0.5">
+            Create inquiry quotes, share letterhead PDFs on WhatsApp, and convert confirmed quotes to Billing.
+          </p>
+        </div>
+        {viewMode === 'list' ? (
+          <button
+            type="button"
+            onClick={openNewQuoteForm}
+            className="px-4 py-2.5 bg-jts-red hover:bg-jts-crimson text-white font-bold text-xs sm:text-sm rounded-xl shadow-sm transition shrink-0 flex items-center justify-center gap-1.5"
+          >
+            <span>➕ New Quotation</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => { resetForm(); setViewMode('list'); }}
+            className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs rounded-xl transition shrink-0"
+          >
+            ← Back to Quotations
+          </button>
+        )}
       </div>
 
-      {createdOrder && (
-        <div className="bg-green-50 border border-green-200 rounded-2xl p-5 shadow-sm">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-xl">✅</span>
-                <h3 className="font-bold text-green-900 text-sm">
-                  Bulk Food Order #{createdOrder.orderId} Recorded!
-                </h3>
-              </div>
-              <p className="text-xs text-green-800 mt-1">
-                <strong>{createdOrder.customerName}</strong> ({createdOrder.phone}) • {createdOrder.date}
-              </p>
-              <p className="text-xs text-green-700 mt-0.5">
-                Total Amount: <span className="font-black text-sm">₹{createdOrder.grandTotal}</span> • Status: <strong>{createdOrder.paymentReceived ? 'Paid' : 'Pending'}</strong>
-              </p>
-              <p className="text-[11px] text-green-600 mt-2 font-medium">
-                💡 This order has been added to customer billing for {createdOrder.date.split('/').slice(1).join('/')} and will appear in monthly statements.
-              </p>
-            </div>
-            <div className="flex flex-col gap-2">
-              {onSwitchToBilling && (
-                <button
-                  type="button"
-                  onClick={onSwitchToBilling}
-                  className="px-3.5 py-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-bold rounded-xl transition shadow-sm whitespace-nowrap"
-                >
-                  💰 View in Billing Tab →
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setCreatedOrder(null)}
-                className="px-3.5 py-1.5 bg-white border border-green-300 text-green-800 text-xs font-bold rounded-xl hover:bg-green-50 transition"
-              >
-                Log Another Order
-              </button>
-            </div>
-          </div>
+      {bannerMsg && (
+        <div className="bg-green-50 border border-green-200 text-green-800 px-4 py-3 rounded-xl text-xs font-semibold flex items-center justify-between gap-3">
+          <span>{bannerMsg}</span>
+          <button type="button" onClick={() => setBannerMsg('')} className="text-green-600 hover:text-green-900 font-bold">✕</button>
         </div>
       )}
 
@@ -3952,291 +4951,434 @@ function BulkFoodTab({ password, onSwitchToBilling }) {
         </div>
       )}
 
-      <form onSubmit={handleSubmitBulkOrder} className="flex flex-col gap-4">
-        {/* Customer & Date Selection */}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5 space-y-4">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-gray-500">
-            Step 1: Customer & Function Date
-          </h3>
-
-          <div className="space-y-2">
-            <label className="text-[11px] font-bold text-gray-700 uppercase tracking-wide block">
-              Customer (Search Name or Mobile) *
-            </label>
-            <CustomerSearchDropdown
-              password={password}
-              selectedCustomer={selectedCustomer}
-              onSelectCustomer={handleSelectCustomer}
-              onClear={handleClearCustomer}
-              onPromptAddCustomer={(query) => {
-                setPromptQuery(query);
-                setIsAddModalOpen(true);
-              }}
-              placeholder="Enter name (dropdown) or 10-digit mobile number..."
-            />
+      {/* ─── VIEW 1: QUOTATIONS LIST (DATE ORDER) ─── */}
+      {viewMode === 'list' && (
+        <div className="space-y-3">
+          {/* Status filter pills */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                  statusFilter === 'all' ? 'bg-gray-900 text-white' : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'
+                }`}
+              >
+                All ({quotations.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('QUOTED')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                  statusFilter === 'QUOTED' ? 'bg-amber-500 text-white' : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'
+                }`}
+              >
+                📝 Quoted ({quotedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('CONVERTED')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                  statusFilter === 'CONVERTED' ? 'bg-green-600 text-white' : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'
+                }`}
+              >
+                ✅ Converted ({convertedCount})
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={fetchQuotations}
+              disabled={loadingList}
+              className="px-3 py-1.5 text-xs font-semibold text-gray-600 bg-white border border-gray-200 hover:bg-gray-50 rounded-xl transition"
+            >
+              {loadingList ? 'Loading…' : '🔄 Refresh'}
+            </button>
           </div>
 
-          {selectedCustomer && (
-            <div className="p-3.5 bg-red-50/40 border border-red-100 rounded-xl space-y-2">
-              <div className="flex justify-between items-center">
-                <div>
-                  <span className="font-bold text-gray-900 text-sm">{selectedCustomer.name}</span>
-                  <span className="text-xs text-gray-500 ml-2 font-mono">{selectedCustomer.phone}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleClearCustomer}
-                  className="text-xs text-red-600 font-bold hover:underline"
-                >
-                  Change
-                </button>
-              </div>
+          {loadingList && quotations.length === 0 ? (
+            <div className="text-center py-8 text-sm text-gray-500 animate-pulse">Loading quotations…</div>
+          ) : filteredQuotations.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-gray-100 p-8 text-center text-gray-400">
+              <p className="text-3xl mb-2">📄</p>
+              <p className="text-sm font-semibold text-gray-600">No quotations found</p>
+              <p className="text-xs text-gray-400 mt-1">Click &ldquo;➕ New Quotation&rdquo; above to create your first bulk food quote.</p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {filteredQuotations.map((q) => {
+                const isExpanded = expandedQuoteId === q.quoteId;
+                const isConverted = q.status === 'CONVERTED';
+                const quoteItems = Array.isArray(q.items) ? q.items : [];
 
-              {selectedCustomer.addresses && selectedCustomer.addresses.length > 1 && (
-                <div>
-                  <label className="text-[11px] font-bold text-gray-600 block mb-1">
-                    Select Delivery Address for this Order:
-                  </label>
-                  <select
-                    value={selectedAddressIndex}
-                    onChange={e => setSelectedAddressIndex(Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 border border-gray-200 rounded-lg text-xs bg-white focus:outline-none focus:ring-1 focus:ring-jts-red font-medium"
+                return (
+                  <div
+                    key={q.quoteId}
+                    className={`bg-white rounded-2xl shadow-sm border transition overflow-hidden ${
+                      isExpanded ? 'border-jts-red/40 ring-1 ring-jts-red/20' : 'border-gray-100'
+                    }`}
                   >
-                    {selectedCustomer.addresses.map((a, i) => (
-                      <option key={a.id || i} value={i}>
-                        {a.name || `Address ${i + 1}`}: {a.wingFlat ? a.wingFlat + ', ' : ''}{a.building || ''} ({a.locality || ''}) {a.isDefault ? '★ Default' : ''}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-            </div>
-          )}
+                    {/* Summary Row */}
+                    <div
+                      onClick={() => setExpandedQuoteId(isExpanded ? null : q.quoteId)}
+                      className="p-4 flex items-start justify-between gap-3 cursor-pointer hover:bg-gray-50/70 transition"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-extrabold text-jts-navy bg-blue-50 px-2 py-0.5 rounded-md">
+                            📅 {q.date}
+                          </span>
+                          <span className="font-bold text-gray-900 text-sm">{q.customer?.name || 'Customer'}</span>
+                          {isConverted ? (
+                            <span className="text-[10px] font-bold bg-green-100 text-green-700 px-2 py-0.5 rounded-full">
+                              Converted ✅
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
+                              Quoted 📝
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-gray-500 mt-1">
+                          📞 {q.customer?.phone} • #{q.quoteId}
+                          {q.convertedOrderId && <span className="text-green-700 font-semibold"> → Order #{q.convertedOrderId}</span>}
+                        </p>
+                        <p className="text-xs text-gray-600 mt-1 font-medium">
+                          {q.persons} persons × ₹{(Number(q.ratePerPerson) || 0).toLocaleString('en-IN')}/person • {quoteItems.length} item{quoteItems.length === 1 ? '' : 's'}
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <p className="text-base font-black text-jts-red">
+                          ₹{(Number(q.grandTotal) || 0).toLocaleString('en-IN')}
+                        </p>
+                        <span className="text-xs text-gray-400 font-bold">{isExpanded ? '▲' : '▼'}</span>
+                      </div>
+                    </div>
 
-          <div>
-            <label className="text-[11px] font-bold text-gray-700 uppercase tracking-wide block mb-1">
-              Function / Delivery Date *
-            </label>
-            <input
-              type="date"
-              value={date}
-              onChange={e => setDate(e.target.value)}
-              className="w-full sm:w-64 px-3 py-2 border border-gray-200 rounded-xl text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-jts-red"
-              required
-            />
-          </div>
-        </div>
+                    {/* Expanded Details & Actions */}
+                    {isExpanded && (
+                      <div className="px-4 pb-4 pt-2 border-t border-gray-100 bg-gray-50/50 space-y-3">
+                        {q.customer?.address && (
+                          <p className="text-xs text-gray-600">📍 {q.customer.address}</p>
+                        )}
 
-        {/* 20 Food Item Rows */}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5">
-          <div className="flex justify-between items-center mb-3">
-            <div>
-              <h3 className="text-xs font-bold uppercase tracking-wider text-gray-500">
-                Step 2: Food Items (Up to 20 Rows)
-              </h3>
-              <p className="text-xs text-gray-500 mt-0.5">
-                Add each food item, quantity, and unit price
-              </p>
-            </div>
-            <span className="text-xs font-bold text-gray-600 bg-gray-100 px-2.5 py-1 rounded-lg">
-              {items.length} / 20 rows
-            </span>
-          </div>
+                        <div>
+                          <p className="text-[11px] font-bold text-gray-500 uppercase tracking-wide mb-1.5">
+                            Quoted Menu Items ({quoteItems.length})
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {quoteItems.map((it, idx) => (
+                              <span
+                                key={idx}
+                                className="text-xs bg-white border border-gray-200 text-gray-800 font-medium px-2.5 py-1 rounded-lg"
+                              >
+                                {idx + 1}. {typeof it === 'string' ? it : (it?.name || it?.item)}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
 
-          <div className="overflow-x-auto pb-1">
-            <table className="w-full text-left text-xs min-w-[500px]">
-              <thead>
-                <tr className="border-b border-gray-200 text-gray-500 font-bold uppercase tracking-wider">
-                  <th className="py-2 px-1 w-7 text-center">#</th>
-                  <th className="py-2 px-2 min-w-[180px] whitespace-nowrap">Item Name *</th>
-                  <th className="py-2 px-1.5 w-16 sm:w-20 text-center whitespace-nowrap">Qty *</th>
-                  <th className="py-2 px-1.5 w-20 sm:w-24 text-right whitespace-nowrap">Price (₹) *</th>
-                  <th className="py-2 px-2 w-20 sm:w-24 text-right whitespace-nowrap">Total (₹)</th>
-                  <th className="py-2 px-1 w-8 text-center"></th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100">
-                {items.map((row, idx) => {
-                  const q = Number(row.quantity) || 0;
-                  const p = Number(row.price) || 0;
-                  const rowTotal = q * p;
+                        {q.notes && (
+                          <p className="text-xs text-gray-600 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                            📝 <strong>Notes:</strong> {q.notes}
+                          </p>
+                        )}
 
-                  return (
-                    <tr key={row.id || idx} className="hover:bg-gray-50/50">
-                      <td className="py-2 px-1 text-center font-bold text-gray-400">
-                        {idx + 1}
-                      </td>
-                      <td className="py-2 px-2 min-w-[180px]">
-                        <input
-                          type="text"
-                          placeholder="Item Name"
-                          value={row.item}
-                          onChange={e => handleItemChange(idx, 'item', e.target.value)}
-                          className="w-full min-w-[170px] px-2.5 py-1.5 border border-gray-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-jts-red"
-                          required
-                        />
-                      </td>
-                      <td className="py-2 px-1.5 w-16 sm:w-20">
-                        <input
-                          type="number"
-                          min="1"
-                          step="1"
-                          placeholder="Qty"
-                          value={row.quantity}
-                          onChange={e => handleItemChange(idx, 'quantity', e.target.value)}
-                          className="w-full px-1.5 py-1.5 border border-gray-200 rounded-lg text-xs font-bold text-center focus:outline-none focus:ring-1 focus:ring-jts-red"
-                          required
-                        />
-                      </td>
-                      <td className="py-2 px-1.5 w-20 sm:w-24">
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          placeholder="Rate ₹"
-                          value={row.price}
-                          onChange={e => handleItemChange(idx, 'price', e.target.value)}
-                          className="w-full px-2 py-1.5 border border-gray-200 rounded-lg text-xs font-bold text-right focus:outline-none focus:ring-1 focus:ring-jts-red"
-                          required
-                        />
-                      </td>
-                      <td className="py-2 px-2 text-right font-black text-gray-800 text-xs whitespace-nowrap">
-                        ₹{rowTotal.toLocaleString('en-IN')}
-                      </td>
-                      <td className="py-2 px-1 text-center">
-                        {items.length > 1 && (
+                        {/* Action Buttons */}
+                        <div className="flex flex-wrap gap-2 pt-2 border-t border-gray-200/70">
                           <button
                             type="button"
-                            onClick={() => handleRemoveRow(idx)}
-                            className="text-gray-400 hover:text-red-600 font-bold p-1 rounded"
-                            title="Delete row"
+                            onClick={() => handleShareQuote(q)}
+                            className="flex-1 min-w-[140px] py-2 px-3 bg-green-600 hover:bg-green-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 shadow-sm"
                           >
-                            ✕
+                            <WhatsAppIcon className="w-4 h-4" />
+                            <span>Share PDF on WhatsApp</span>
                           </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+
+                          <button
+                            type="button"
+                            onClick={() => downloadQuotationPdf(q)}
+                            className="py-2 px-3 bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 text-xs font-bold rounded-xl transition"
+                          >
+                            📄 Download PDF
+                          </button>
+
+                          {!isConverted ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleConvertQuote(q)}
+                                disabled={convertingId === q.quoteId}
+                                className="flex-1 min-w-[140px] py-2 px-3 bg-jts-navy hover:opacity-90 text-white text-xs font-bold rounded-xl transition shadow-sm disabled:opacity-50"
+                              >
+                                {convertingId === q.quoteId ? 'Converting…' : '✅ Convert to Billing'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditQuoteForm(q)}
+                                className="py-2 px-3 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold rounded-xl transition"
+                              >
+                                ✏️ Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteQuote(q)}
+                                disabled={deletingId === q.quoteId}
+                                className="py-2 px-3 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-bold rounded-xl transition disabled:opacity-50"
+                              >
+                                {deletingId === q.quoteId ? '…' : '🗑️ Delete'}
+                              </button>
+                            </>
+                          ) : (
+                            onSwitchToBilling && (
+                              <button
+                                type="button"
+                                onClick={onSwitchToBilling}
+                                className="flex-1 min-w-[140px] py-2 px-3 bg-jts-red hover:bg-jts-crimson text-white text-xs font-bold rounded-xl transition shadow-sm"
+                              >
+                                💰 Open in Billing Tab →
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ─── VIEW 2: CREATE / EDIT QUOTATION FORM ─── */}
+      {viewMode === 'form' && (
+        <form onSubmit={handleSubmitQuotation} className="flex flex-col gap-4">
+          {/* Step 1: Customer & Event Date */}
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5 space-y-4">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-gray-500">
+              {editingQuoteId ? `Editing Quotation #${editingQuoteId}` : 'Step 1: Customer & Event Date'}
+            </h3>
+
+            <div className="space-y-2">
+              <label className="text-[11px] font-bold text-gray-700 uppercase tracking-wide block">
+                Customer (Search Name or Mobile) *
+              </label>
+              <CustomerSearchDropdown
+                password={password}
+                selectedCustomer={selectedCustomer}
+                onSelectCustomer={handleSelectCustomer}
+                onClear={handleClearCustomer}
+                onPromptAddCustomer={(query) => {
+                  setPromptQuery(query);
+                  setIsAddModalOpen(true);
+                }}
+                placeholder="Enter name (dropdown) or 10-digit mobile number..."
+              />
+            </div>
+
+            {selectedCustomer && (
+              <div className="p-3.5 bg-red-50/40 border border-red-100 rounded-xl space-y-2">
+                <div className="flex justify-between items-center">
+                  <div>
+                    <span className="font-bold text-gray-900 text-sm">{selectedCustomer.name}</span>
+                    <span className="text-xs text-gray-500 ml-2 font-mono">{selectedCustomer.phone}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleClearCustomer}
+                    className="text-xs text-red-600 font-bold hover:underline"
+                  >
+                    Change
+                  </button>
+                </div>
+
+                {selectedCustomer.addresses && selectedCustomer.addresses.length > 1 && (
+                  <div>
+                    <label className="text-[11px] font-bold text-gray-600 block mb-1">
+                      Select Delivery Address:
+                    </label>
+                    <select
+                      value={selectedAddressIndex}
+                      onChange={e => setSelectedAddressIndex(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 border border-gray-200 rounded-lg text-xs bg-white focus:outline-none focus:ring-1 focus:ring-jts-red font-medium"
+                    >
+                      {selectedCustomer.addresses.map((a, i) => (
+                        <option key={a.id || i} value={i}>
+                          {a.name || `Address ${i + 1}`}: {a.wingFlat ? a.wingFlat + ', ' : ''}{a.building || ''} ({a.locality || ''}) {a.isDefault ? '★ Default' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div>
+              <label className="text-[11px] font-bold text-gray-700 uppercase tracking-wide block mb-1">
+                Event / Delivery Date *
+              </label>
+              <input
+                type="date"
+                value={date}
+                onChange={e => setDate(e.target.value)}
+                className="w-full sm:w-64 px-3 py-2 border border-gray-200 rounded-xl text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-jts-red"
+                required
+              />
+            </div>
           </div>
 
-          <div className="flex justify-between items-center mt-3 pt-3 border-t border-gray-100 flex-wrap gap-2">
+          {/* Step 2: Menu Items (Names Only) */}
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5 space-y-3">
+            <div className="flex justify-between items-center">
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-gray-500">
+                  Step 2: Menu Items (Up to 20)
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  List the dish / item names included in this quotation
+                </p>
+              </div>
+              <span className="text-xs font-bold text-gray-600 bg-gray-100 px-2.5 py-1 rounded-lg">
+                {items.length} / 20
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              {items.map((row, idx) => (
+                <div key={row.id || idx} className="flex items-center gap-2">
+                  <span className="w-6 text-center text-xs font-bold text-gray-400 shrink-0">{idx + 1}.</span>
+                  <input
+                    type="text"
+                    placeholder={`Item name (e.g. Paneer Sabji, Dal, Naan, Sweet)`}
+                    value={row.name}
+                    onChange={e => handleItemChange(idx, e.target.value)}
+                    className="flex-1 px-3 py-2 border border-gray-200 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-jts-red"
+                    required={idx === 0}
+                  />
+                  {items.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveRow(idx)}
+                      className="p-2 text-gray-400 hover:text-red-600 font-bold rounded-lg hover:bg-red-50 transition shrink-0"
+                      title="Remove item"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
             <button
               type="button"
               onClick={handleAddRow}
               disabled={items.length >= 20}
-              className={`px-3 py-1.5 text-xs font-bold rounded-lg transition flex items-center gap-1.5 ${
+              className={`px-3.5 py-2 text-xs font-bold rounded-xl transition flex items-center gap-1.5 ${
                 items.length >= 20
                   ? 'bg-gray-100 text-gray-400 cursor-not-allowed'
                   : 'bg-red-50 text-jts-red hover:bg-red-100'
               }`}
             >
-              <span>➕ Add Item Row</span>
+              <span>➕ Add Item</span>
               {items.length >= 20 && <span className="text-[10px] font-normal">(Max 20 reached)</span>}
             </button>
-
-            <div className="text-right">
-              <span className="text-xs text-gray-500 mr-3">
-                Total Qty: <strong>{totalQuantity}</strong>
-              </span>
-              <span className="text-xs text-gray-500 mr-2">Grand Total:</span>
-              <span className="text-lg font-black text-jts-red">
-                ₹{totalAmount.toLocaleString('en-IN')}
-              </span>
-            </div>
           </div>
-        </div>
 
-        {/* Step 3: Payment & Notes */}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5 space-y-3">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-gray-500">
-            Step 3: Payment & Instructions
-          </h3>
+          {/* Step 3: Persons, Per-Person Rate & Total */}
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5 space-y-4">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-gray-500">
+              Step 3: Pricing Details
+            </h3>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="text-[11px] font-bold text-gray-600 block mb-1">
-                Payment Status
-              </label>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPaymentStatus('Pending')}
-                  className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition border ${
-                    paymentStatus === 'Pending'
-                      ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
-                      : 'bg-white text-gray-700 border-gray-200'
-                  }`}
-                >
-                  Payment Pending
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPaymentStatus('Paid')}
-                  className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition border ${
-                    paymentStatus === 'Paid'
-                      ? 'bg-green-600 text-white border-green-600 shadow-sm'
-                      : 'bg-white text-gray-700 border-gray-200'
-                  }`}
-                >
-                  Already Paid
-                </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-[11px] font-bold text-gray-700 uppercase tracking-wide block mb-1">
+                  Number of Persons *
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="e.g. 50"
+                  value={persons}
+                  onChange={e => setPersons(e.target.value)}
+                  className="w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm font-bold focus:outline-none focus:ring-2 focus:ring-jts-red"
+                  required
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-bold text-gray-700 uppercase tracking-wide block mb-1">
+                  Per-Person Rate (₹) *
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  placeholder="e.g. 350"
+                  value={ratePerPerson}
+                  onChange={e => setRatePerPerson(e.target.value)}
+                  className="w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm font-bold focus:outline-none focus:ring-2 focus:ring-jts-red"
+                  required
+                />
               </div>
             </div>
 
+            <div className="bg-jts-cream border border-jts-gold/50 rounded-xl p-4 flex items-center justify-between">
+              <div>
+                <p className="text-xs font-bold text-gray-600 uppercase tracking-wide">Total Quotation Amount</p>
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  {parsedPersons} persons × ₹{parsedRate.toLocaleString('en-IN')}/person
+                </p>
+              </div>
+              <p className="text-2xl font-black text-jts-red">
+                ₹{totalRate.toLocaleString('en-IN')}/-
+              </p>
+            </div>
+
             <div>
               <label className="text-[11px] font-bold text-gray-600 block mb-1">
-                Payment Method
+                Notes / Special Instructions (Optional)
               </label>
-              <div className="flex gap-2">
-                {['Cash', 'Online', 'UPI'].map(m => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setPaymentMode(m)}
-                    className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition border ${
-                      paymentMode === m
-                        ? 'bg-jts-red text-white border-jts-red shadow-sm'
-                        : 'bg-white text-gray-700 border-gray-200'
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
-              </div>
+              <textarea
+                rows={2}
+                value={notes}
+                onChange={e => setNotes(e.target.value)}
+                placeholder="e.g. Delivery time 12:30 PM, Jain without onion/garlic, disposable plates included"
+                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs focus:ring-1 focus:ring-jts-red focus:outline-none"
+              />
             </div>
           </div>
 
-          <div>
-            <label className="text-[11px] font-bold text-gray-600 block mb-1">
-              Order Notes / Special Catering Instructions (Optional)
-            </label>
-            <textarea
-              rows={2}
-              value={notes}
-              onChange={e => setNotes(e.target.value)}
-              placeholder="e.g. Function time: 12:30 PM, delivery at gate, pack separate spoons"
-              className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs focus:ring-1 focus:ring-jts-red focus:outline-none"
-            />
+          {/* Submit */}
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => { resetForm(); setViewMode('list'); }}
+              className="px-4 py-3.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-sm rounded-xl transition"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || !selectedCustomer}
+              className={`flex-1 py-3.5 rounded-xl font-black text-sm text-white shadow-md transition flex items-center justify-center gap-2 ${
+                submitting || !selectedCustomer
+                  ? 'bg-gray-300 cursor-not-allowed'
+                  : 'bg-jts-red hover:bg-jts-crimson active:scale-[0.99]'
+              }`}
+            >
+              <span>📄</span>
+              <span>
+                {submitting
+                  ? 'Saving Quotation…'
+                  : editingQuoteId
+                    ? `Update Quotation • ₹${totalRate.toLocaleString('en-IN')}`
+                    : `Save Quotation • ₹${totalRate.toLocaleString('en-IN')}`}
+              </span>
+            </button>
           </div>
-        </div>
-
-        {/* Submit Button */}
-        <button
-          type="submit"
-          disabled={submitting || !selectedCustomer}
-          className={`w-full py-3.5 rounded-xl font-black text-sm text-white shadow-md transition flex items-center justify-center gap-2 ${
-            submitting || !selectedCustomer
-              ? 'bg-gray-300 cursor-not-allowed'
-              : 'bg-jts-red hover:bg-jts-crimson active:scale-[0.99]'
-          }`}
-        >
-          <span>🍲</span>
-          <span>{submitting ? 'Logging Bulk Food Order...' : `Log Bulk Food Order • ₹${totalAmount.toLocaleString('en-IN')}`}</span>
-        </button>
-      </form>
+        </form>
+      )}
 
       {/* Add Customer Modal */}
       <AddCustomerModal
@@ -4278,11 +5420,19 @@ const getBillingTodayComp = () => {
 
 // ─── Billing Tab ──────────────────────────────────────────────────────────────
 function BillingTab({ password }) {
-  const [monthPickerValue, setMonthPickerValue] = useState(() => {
+  const getTodayIso = () => {
     const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  });
-  
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const getMonthStartIso = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+  };
+
+  const [filterMode, setFilterMode] = useState('till_date'); // 'till_date' | 'custom'
+  const [customFromDate, setCustomFromDate] = useState(getMonthStartIso);
+  const [customToDate, setCustomToDate] = useState(getTodayIso);
+
   const [customers, setCustomers] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -4293,15 +5443,62 @@ function BillingTab({ password }) {
   // Hidden references for the shareable bill
   const [shareData, setShareData] = useState(null);
   const [selectedCustomer, setSelectedCustomer] = useState(null);
-  
+  const [selectedOrderIds, setSelectedOrderIds] = useState([]);
+
   const [refreshKey, setRefreshKey] = useState(0);
   const [recordAmount, setRecordAmount] = useState('');
   const [recordMethod, setRecordMethod] = useState('Gpay');
-  const [recordDate, setRecordDate] = useState(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  });
+  const [recordDate, setRecordDate] = useState(getTodayIso);
   const [isRecording, setIsRecording] = useState(false);
+
+  const periodLabel = filterMode === 'till_date'
+    ? `Till Date (${formatInputToDate(getTodayIso())})`
+    : customFromDate === customToDate
+      ? formatInputToDate(customFromDate)
+      : `${formatInputToDate(customFromDate)} to ${formatInputToDate(customToDate)}`;
+
+  const periodFileTag = filterMode === 'till_date'
+    ? `TillDate_${getTodayIso()}`
+    : `${customFromDate}_to_${customToDate}`;
+
+  const openCustomerModal = (cust) => {
+    setSelectedCustomer(cust);
+    setModalOrderFilter('all');
+    const unpaidIds = (cust.unpaidOrders || []).map(o => o.orderId || o.id);
+    setSelectedOrderIds(unpaidIds);
+    setRecordAmount(cust.totalPending > 0 ? String(cust.totalPending) : '');
+  };
+
+  const syncRecordAmountFromSelected = (ids, cust) => {
+    if (!cust) return;
+    const idSet = new Set(ids);
+    const sum = (cust.unpaidOrders || [])
+      .filter(o => idSet.has(o.orderId || o.id))
+      .reduce((acc, o) => acc + (Number(o.outstanding) || 0), 0);
+    setRecordAmount(sum > 0 ? String(sum) : '');
+  };
+
+  const toggleOrderSelection = (order) => {
+    if (!selectedCustomer) return;
+    const id = order.orderId || order.id;
+    const nextIds = selectedOrderIds.includes(id)
+      ? selectedOrderIds.filter(x => x !== id)
+      : [...selectedOrderIds, id];
+    setSelectedOrderIds(nextIds);
+    syncRecordAmountFromSelected(nextIds, selectedCustomer);
+  };
+
+  const handleSelectAllPending = () => {
+    if (!selectedCustomer) return;
+    const allIds = (selectedCustomer.unpaidOrders || []).map(o => o.orderId || o.id);
+    setSelectedOrderIds(allIds);
+    syncRecordAmountFromSelected(allIds, selectedCustomer);
+  };
+
+  const handleClearPendingSelection = () => {
+    setSelectedOrderIds([]);
+    setRecordAmount('');
+  };
 
   const handleRecordPayment = async (e) => {
     e.preventDefault();
@@ -4316,13 +5513,17 @@ function BillingTab({ password }) {
       const [year, month, day] = recordDate.split('-');
       const formattedDate = `${day}/${month}/${year}`;
       
-      const ordersToPay = [...selectedCustomer.unpaidOrders].filter(o => o.outstanding > 0);
+      const selectedSet = new Set(selectedOrderIds);
+      const baseUnpaid = [...selectedCustomer.unpaidOrders].filter(o => o.outstanding > 0);
+      const ordersToPay = selectedOrderIds.length > 0
+        ? baseUnpaid.filter(o => selectedSet.has(o.orderId || o.id))
+        : baseUnpaid;
       
       for (const order of ordersToPay) {
         if (remaining <= 0) break;
         const applyAmt = Math.min(order.outstanding, remaining);
         remaining -= applyAmt;
-        const newPaid = order.paid + applyAmt;
+        const newPaid = (order.directPaid !== undefined ? order.directPaid : order.paid || 0) + applyAmt;
         
         updates.push({
           orderId: order.orderId || order.id,
@@ -4342,7 +5543,7 @@ function BillingTab({ password }) {
              orderId: lastOrder.orderId || lastOrder.id,
              paymentReceived: true,
              paymentMethod: recordMethod,
-             amountReceived: (lastOrder.paid || 0) + remaining,
+             amountReceived: (lastOrder.directPaid !== undefined ? lastOrder.directPaid : lastOrder.paid || 0) + remaining,
              paymentDate: formattedDate
            });
         } else if (selectedCustomer.orders.length > 0) {
@@ -4351,7 +5552,7 @@ function BillingTab({ password }) {
              orderId: lastOrder.orderId || lastOrder.id,
              paymentReceived: true,
              paymentMethod: recordMethod,
-             amountReceived: (lastOrder.paid || 0) + remaining,
+             amountReceived: (lastOrder.directPaid !== undefined ? lastOrder.directPaid : lastOrder.paid || 0) + remaining,
              paymentDate: formattedDate
            });
         }
@@ -4366,6 +5567,7 @@ function BillingTab({ password }) {
       
       alert('Payment recorded successfully!');
       setRecordAmount('');
+      setSelectedOrderIds([]);
       setSelectedCustomer(null);
       setRefreshKey(prev => prev + 1);
     } catch (err) {
@@ -4377,12 +5579,17 @@ function BillingTab({ password }) {
 
   useEffect(() => {
     const fetchBilling = async () => {
+      if (filterMode === 'custom' && (!customFromDate || !customToDate)) return;
       setLoading(true);
       setError('');
       try {
-        const [year, month] = monthPickerValue.split('-');
-        const apiMonth = `${month}/${year}`;
-        const res = await getAdminOrders({ month: apiMonth }, password);
+        const params = filterMode === 'till_date'
+          ? { all: 'true' }
+          : {
+              fromDate: formatInputToDate(customFromDate),
+              toDate: formatInputToDate(customToDate)
+            };
+        const res = await getAdminOrders(params, password);
         
         const orders = res.data.orders || [];
         const todayComp = getBillingTodayComp();
@@ -4516,7 +5723,7 @@ function BillingTab({ password }) {
     };
 
     fetchBilling();
-  }, [monthPickerValue, password, refreshKey]);
+  }, [filterMode, customFromDate, customToDate, password, refreshKey]);
 
   const handleShare = async (customer) => {
     setShareData(customer);
@@ -4529,14 +5736,14 @@ function BillingTab({ password }) {
           for (let i = 0; i < nodes.length; i++) {
             const blob = await toBlob(nodes[i], { backgroundColor: '#ffffff', pixelRatio: 2 });
             if (!blob) throw new Error('Failed to create image blob');
-            files.push(new File([blob], `Bill_${customer.name}_${monthPickerValue}_Part${i+1}.png`, { type: 'image/png' }));
+            files.push(new File([blob], `Bill_${customer.name}_${periodFileTag}_Part${i+1}.png`, { type: 'image/png' }));
           }
           
           if (navigator.share && navigator.canShare && navigator.canShare({ files })) {
             await navigator.share({
               files,
               title: `Tiffin Bill - ${customer.name}`,
-              text: `Here is your tiffin bill for ${monthPickerValue}. Total pending: ₹${customer.totalPending}/-`,
+              text: `Here is your tiffin bill (${periodLabel}). Total pending: ₹${customer.totalPending}/-`,
             });
           } else {
             // Fallback for browsers that don't support file sharing (e.g. desktop)
@@ -4568,16 +5775,9 @@ function BillingTab({ password }) {
       phone = '91' + phone.slice(1);
     }
 
-    let monthLabel = monthPickerValue;
-    if (monthPickerValue && monthPickerValue.includes('-')) {
-      const [y, m] = monthPickerValue.split('-');
-      const d = new Date(parseInt(y, 10), parseInt(m, 10) - 1, 1);
-      monthLabel = d.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
-    }
-
     const lines = [
       `*JAIN TIFFIN SERVICE*`,
-      `*Monthly Bill: ${monthLabel}*`,
+      `*Bill: ${periodLabel}*`,
       `--------------------------------`,
       `*Customer:* ${cust.name}`,
       `*Phone:* ${cust.phone}`
@@ -4620,6 +5820,8 @@ function BillingTab({ password }) {
     lines.push(`Gpay / PayTM: 87790 84488 (Keyur Shah)`);
     lines.push(``);
     lines.push(`_Thank you for ordering with us!_`);
+    lines.push(``);
+    lines.push(`*_Kindly ignore this message if payment has already been made, and please share the payment screenshot for our records._*`);
 
     const text = encodeURIComponent(lines.join('\n'));
     return phone ? `https://wa.me/${phone}?text=${text}` : `https://wa.me/?text=${text}`;
@@ -4655,20 +5857,60 @@ function BillingTab({ password }) {
 
   return (
     <div className="space-y-4">
-      {/* Month Filter & Print */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-4 print:hidden">
-        <div>
-          <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">Select Month</label>
-          <input 
-            type="month" 
-            value={monthPickerValue}
-            onChange={(e) => setMonthPickerValue(e.target.value)}
-            className="w-full sm:w-auto px-4 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-jts-red transition"
-          />
+      {/* Billing Filter Mode & Print */}
+      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 space-y-3 print:hidden">
+        <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3">
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setFilterMode('till_date')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                filterMode === 'till_date'
+                  ? 'bg-jts-red text-white shadow-sm'
+                  : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+              }`}
+            >
+              <span>📅 Total Outstanding Till Date</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('custom')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                filterMode === 'custom'
+                  ? 'bg-jts-red text-white shadow-sm'
+                  : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+              }`}
+            >
+              <span>🗓️ Custom Date Range</span>
+            </button>
+          </div>
+          <button onClick={() => window.print()} className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl transition text-xs sm:text-sm flex items-center justify-center gap-2 shrink-0">
+            🖨️ Print Report
+          </button>
         </div>
-        <button onClick={() => window.print()} className="px-5 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl transition text-sm flex items-center justify-center gap-2">
-          🖨️ Print Report
-        </button>
+
+        {filterMode === 'custom' && (
+          <div className="grid grid-cols-2 gap-3 pt-2 border-t border-gray-100">
+            <div>
+              <label className="block text-[11px] font-semibold text-gray-500 uppercase tracking-wide mb-1">From Date</label>
+              <input
+                type="date"
+                value={customFromDate}
+                onChange={(e) => setCustomFromDate(e.target.value)}
+                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-jts-red transition"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-gray-500 uppercase tracking-wide mb-1">To Date</label>
+              <input
+                type="date"
+                value={customToDate}
+                onChange={(e) => setCustomToDate(e.target.value)}
+                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-jts-red transition"
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Customer Search Bar */}
@@ -4750,42 +5992,12 @@ function BillingTab({ password }) {
         </button>
       </div>
 
-      {/* Monthly Financial Summary Card */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 print:hidden">
-        <div className="grid grid-cols-3 divide-x divide-gray-100 text-center">
-          <div className="px-2">
-            <p className="text-xs text-gray-400 font-medium mb-0.5 uppercase tracking-wide">Total Billed</p>
-            <p className="text-lg sm:text-2xl font-black text-gray-900">
-              ₹{totalBilledAmt.toLocaleString('en-IN')}/-
-            </p>
-            <p className="text-[11px] text-gray-400 mt-0.5">
-              {allTotalCount} customer{allTotalCount === 1 ? '' : 's'}
-              {totalUpcomingAmt > 0 ? ` • ₹${totalUpcomingAmt.toLocaleString('en-IN')} scheduled` : ''}
-            </p>
-          </div>
-          <div className="px-2">
-            <p className="text-xs text-green-600 font-medium mb-0.5 uppercase tracking-wide">Total Received</p>
-            <p className="text-lg sm:text-2xl font-black text-green-600">
-              ₹{totalPaidAmt.toLocaleString('en-IN')}/-
-            </p>
-            <p className="text-[11px] text-gray-400 mt-0.5">{allPaidCount} paid in full</p>
-          </div>
-          <div className="px-2">
-            <p className="text-xs text-jts-red font-medium mb-0.5 uppercase tracking-wide">Outstanding</p>
-            <p className="text-lg sm:text-2xl font-black text-jts-red">
-              ₹{totalPendingAmt.toLocaleString('en-IN')}/-
-            </p>
-            <p className="text-[11px] text-gray-400 mt-0.5">{allPendingCount} pending</p>
-          </div>
-        </div>
-      </div>
-
       {loading ? (
         <div className="text-center text-sm text-gray-500 py-6 animate-pulse">Loading billing data...</div>
       ) : error ? (
         <div className="bg-red-50 text-red-600 p-4 rounded-xl text-sm font-medium">{error}</div>
       ) : customers.length === 0 ? (
-        <div className="text-center text-sm text-gray-500 py-6">No orders found for this month.</div>
+        <div className="text-center text-sm text-gray-500 py-6">No orders found for this period.</div>
       ) : displayedCustomers.length === 0 ? (
         <div className="text-center text-sm text-gray-500 py-10 bg-white rounded-2xl border border-gray-100 p-6">
           <p className="text-3xl mb-2">🔍</p>
@@ -4794,7 +6006,7 @@ function BillingTab({ password }) {
             {searchQuery.trim()
               ? `No customers matching "${searchQuery}" in ${statusFilter} list`
               : statusFilter === 'pending'
-                ? 'No pending payments for this month! All customers are paid in full. 🎉'
+                ? 'No pending payments for this period! All customers are paid in full. 🎉'
                 : 'No customers found for this filter.'}
           </p>
           {searchQuery.trim() && (
@@ -4816,7 +6028,7 @@ function BillingTab({ password }) {
               <div 
                 key={cust.phone} 
                 className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer hover:shadow-md transition"
-                onClick={() => { setSelectedCustomer(cust); setModalOrderFilter('all'); }}
+                onClick={() => openCustomerModal(cust)}
               >
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
@@ -4874,6 +6086,40 @@ function BillingTab({ password }) {
         </div>
       )}
 
+      {/* Financial Summary Card (Bottom of Page) */}
+      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 print:hidden">
+        <div className="flex items-center justify-between border-b border-gray-100 pb-2 mb-3">
+          <span className="text-xs font-bold text-gray-500 uppercase tracking-wide">Billing Totals</span>
+          <span className="text-[11px] font-semibold text-gray-500 bg-gray-100 px-2.5 py-0.5 rounded-full">{periodLabel}</span>
+        </div>
+        <div className="grid grid-cols-3 divide-x divide-gray-100 text-center">
+          <div className="px-2">
+            <p className="text-xs text-gray-400 font-medium mb-0.5 uppercase tracking-wide">Total Billed</p>
+            <p className="text-lg sm:text-2xl font-black text-gray-900">
+              ₹{totalBilledAmt.toLocaleString('en-IN')}/-
+            </p>
+            <p className="text-[11px] text-gray-400 mt-0.5">
+              {allTotalCount} customer{allTotalCount === 1 ? '' : 's'}
+              {totalUpcomingAmt > 0 ? ` • ₹${totalUpcomingAmt.toLocaleString('en-IN')} scheduled` : ''}
+            </p>
+          </div>
+          <div className="px-2">
+            <p className="text-xs text-green-600 font-medium mb-0.5 uppercase tracking-wide">Total Received</p>
+            <p className="text-lg sm:text-2xl font-black text-green-600">
+              ₹{totalPaidAmt.toLocaleString('en-IN')}/-
+            </p>
+            <p className="text-[11px] text-gray-400 mt-0.5">{allPaidCount} paid in full</p>
+          </div>
+          <div className="px-2">
+            <p className="text-xs text-jts-red font-medium mb-0.5 uppercase tracking-wide">Outstanding</p>
+            <p className="text-lg sm:text-2xl font-black text-jts-red">
+              ₹{totalPendingAmt.toLocaleString('en-IN')}/-
+            </p>
+            <p className="text-[11px] text-gray-400 mt-0.5">{allPendingCount} pending</p>
+          </div>
+        </div>
+      </div>
+
       {/* Hidden Bill Template for capturing */}
       {shareData && (() => {
         const billOrders = shareData.orders && shareData.orders.length > 0 ? shareData.orders : shareData.unpaidOrders;
@@ -4889,7 +6135,7 @@ function BillingTab({ password }) {
                 <div key={i} className="bill-capture-node bg-white p-6 w-[450px] border border-gray-100 mb-10">
                   <div className="text-center border-b border-gray-200 pb-4 mb-4">
                     <h2 className="text-2xl font-black text-gray-900 uppercase" style={{ fontFamily: "'Oswald', sans-serif" }}>Jain Tiffin Service</h2>
-                    <p className="text-sm text-gray-500 mt-1">Monthly Bill - {monthPickerValue} {totalPages > 1 ? `(Part ${i+1}/${totalPages})` : ''}</p>
+                    <p className="text-sm text-gray-500 mt-1">Bill - {periodLabel} {totalPages > 1 ? `(Part ${i+1}/${totalPages})` : ''}</p>
                   </div>
                   
                   {i === 0 && (
@@ -4984,7 +6230,7 @@ function BillingTab({ password }) {
                     <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-xs font-bold rounded-full">Partial ⚠️</span>
                   ) : null}
                 </div>
-                <p className="text-xs text-gray-500">{selectedCustomer.phone} • {monthPickerValue}</p>
+                <p className="text-xs text-gray-500">{selectedCustomer.phone} • {periodLabel}</p>
               </div>
               <button onClick={() => setSelectedCustomer(null)} className="p-2 hover:bg-gray-100 rounded-xl transition text-gray-500">✕</button>
             </div>
@@ -4994,7 +6240,14 @@ function BillingTab({ password }) {
               {/* Record Payment form - only if customer has pending amount */}
               {selectedCustomer.totalPending > 0 && (
                 <div className="bg-blue-50 rounded-xl p-4 border border-blue-100">
-                  <h4 className="font-bold text-blue-900 mb-3 text-sm">Record Payment</h4>
+                  <div className="flex items-center justify-between mb-3">
+                    <h4 className="font-bold text-blue-900 text-sm">Record Payment</h4>
+                    {selectedCustomer.unpaidOrders.length > 0 && (
+                      <span className="text-[11px] font-semibold text-blue-700 bg-blue-100 px-2 py-0.5 rounded-full">
+                        {selectedOrderIds.length} of {selectedCustomer.unpaidOrders.length} pending selected
+                      </span>
+                    )}
+                  </div>
                   <form onSubmit={handleRecordPayment} className="space-y-3">
                     <div className="flex gap-2">
                       <input 
@@ -5002,7 +6255,7 @@ function BillingTab({ password }) {
                         placeholder={`Amount (Pending: ₹${selectedCustomer.totalPending})`} 
                         value={recordAmount}
                         onChange={e => setRecordAmount(e.target.value)}
-                        className="w-full px-3 py-2 border border-blue-200 rounded-lg focus:ring-2 focus:ring-blue-400 outline-none text-sm"
+                        className="w-full px-3 py-2 border border-blue-200 rounded-lg focus:ring-2 focus:ring-blue-400 outline-none text-sm bg-white font-semibold"
                         required
                       />
                       <select 
@@ -5019,7 +6272,7 @@ function BillingTab({ password }) {
                         type="date" 
                         value={recordDate}
                         onChange={e => setRecordDate(e.target.value)}
-                        className="flex-1 px-3 py-2 border border-blue-200 rounded-lg focus:ring-2 focus:ring-blue-400 outline-none text-sm"
+                        className="flex-1 px-3 py-2 border border-blue-200 rounded-lg focus:ring-2 focus:ring-blue-400 outline-none text-sm bg-white"
                         required
                       />
                       <button 
@@ -5060,11 +6313,32 @@ function BillingTab({ password }) {
                 </div>
               )}
 
-              {/* Order Filter in Modal */}
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-gray-500 uppercase tracking-wide">
-                  Orders ({selectedCustomer.orders.length})
-                </span>
+              {/* Order Filter & Selection Controls in Modal */}
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-gray-500 uppercase tracking-wide">
+                    Orders ({selectedCustomer.orders.length})
+                  </span>
+                  {selectedCustomer.unpaidOrders.length > 0 && (
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={handleSelectAllPending}
+                        className="text-blue-600 hover:underline font-semibold"
+                      >
+                        Select All
+                      </button>
+                      <span className="text-gray-300">|</span>
+                      <button
+                        type="button"
+                        onClick={handleClearPendingSelection}
+                        className="text-gray-500 hover:underline font-semibold"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
+                </div>
                 {selectedCustomer.unpaidOrders.length > 0 && selectedCustomer.totalPaid > 0 && (
                   <div className="flex gap-1 text-xs">
                     <button
@@ -5089,15 +6363,41 @@ function BillingTab({ password }) {
 
               <div className="space-y-2.5">
                 {(modalOrderFilter === 'pending' ? selectedCustomer.unpaidOrders : selectedCustomer.orders).map((order, idx) => {
+                  const orderKey = order.orderId || order.id;
                   const isOrderPaid = order.outstanding <= 0 || order.paid >= order.grandTotal;
                   const isOrderPartial = order.paid > 0 && order.outstanding > 0;
                   const isOrderFuture = order.isFuture && !isOrderPaid;
+                  const isSelectable = !isOrderPaid && !isOrderFuture;
+                  const isChecked = isSelectable && selectedOrderIds.includes(orderKey);
                   
                   return (
-                    <div key={order.orderId || idx} className="bg-gray-50 rounded-xl p-3 border border-gray-100">
+                    <div
+                      key={orderKey || idx}
+                      onClick={isSelectable ? () => toggleOrderSelection(order) : undefined}
+                      className={`rounded-xl p-3 border transition ${
+                        isSelectable ? 'cursor-pointer' : ''
+                      } ${
+                        isChecked
+                          ? 'bg-blue-50/60 border-blue-300'
+                          : 'bg-gray-50 border-gray-100'
+                      }`}
+                    >
                       <div className="flex justify-between items-start mb-1.5 border-b border-gray-200 pb-1.5">
                         <div className="flex items-center gap-2">
+                          {isSelectable && (
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleOrderSelection(order)}
+                              onClick={(e) => e.stopPropagation()}
+                              className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
+                              aria-label={`Select order on ${order.date} for payment`}
+                            />
+                          )}
                           <span className="font-bold text-gray-800 text-sm">{order.date}</span>
+                          {(order.isBulk || order.category === 'Bulk Food') && (
+                            <span className="text-[10px] bg-amber-100 text-amber-900 font-bold px-1.5 py-0.5 rounded">🍲 Bulk Food</span>
+                          )}
                           {isOrderPaid ? (
                             <span className="text-[10px] bg-green-100 text-green-700 font-bold px-1.5 py-0.5 rounded">Paid ✅</span>
                           ) : isOrderPartial ? (
@@ -5115,7 +6415,18 @@ function BillingTab({ password }) {
                           )}
                         </div>
                       </div>
-                      <p className="text-xs text-gray-600 leading-relaxed">{order.itemsSummary}</p>
+                      {(order.isBulk || order.category === 'Bulk Food') && order.persons && order.ratePerPerson !== undefined ? (
+                        <div className="space-y-1">
+                          <p className="text-xs font-bold text-jts-navy">
+                            👥 {order.persons} persons × ₹{Number(order.ratePerPerson).toLocaleString('en-IN')}/person
+                          </p>
+                          <p className="text-xs text-gray-600 leading-relaxed">
+                            <strong>Items:</strong> {(order.bulkMenuItems || (order.items || []).map(i => i.name || i.item)).join(', ')}
+                          </p>
+                        </div>
+                      ) : (
+                        <p className="text-xs text-gray-600 leading-relaxed">{order.itemsSummary}</p>
+                      )}
                       {order.directPaid > 0 && (
                         <p className="text-[11px] text-green-700 font-medium mt-1 pt-1 border-t border-gray-100 border-dashed">
                           Payment: ₹{order.directPaid} received {order.paymentMethod ? `via ${order.paymentMethod}` : ''} {order.paymentDate ? `on ${order.paymentDate}` : ''}
@@ -5435,11 +6746,58 @@ function SettingsTab({ password, currentMetadata, onMetadataSaved }) {
   );
 }
 
+const ADMIN_SESSION_KEY = 'jts_admin_session';
+const ADMIN_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days of inactivity
+
+function readStoredAdminSession() {
+  try {
+    const raw = localStorage.getItem(ADMIN_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.password !== 'string' || !parsed.password) return null;
+    const lastOpenedAt = Number(parsed.lastOpenedAt) || 0;
+    if (Date.now() - lastOpenedAt > ADMIN_SESSION_TTL_MS) {
+      localStorage.removeItem(ADMIN_SESSION_KEY);
+      return null;
+    }
+    // Slide the 30-day inactivity window forward on every page open
+    localStorage.setItem(ADMIN_SESSION_KEY, JSON.stringify({
+      password: parsed.password,
+      lastOpenedAt: Date.now()
+    }));
+    return parsed.password;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredAdminSession(password) {
+  try {
+    localStorage.setItem(ADMIN_SESSION_KEY, JSON.stringify({
+      password,
+      lastOpenedAt: Date.now()
+    }));
+  } catch { /* ignore storage quota/privacy errors */ }
+}
+
+function clearStoredAdminSession() {
+  try {
+    localStorage.removeItem(ADMIN_SESSION_KEY);
+  } catch { /* ignore */ }
+}
+
 export default function AdminPage() {
-  const [adminPassword, setAdminPassword] = useState('');
-  const [authenticated, setAuthenticated] = useState(false);
+  const [initialPassword] = useState(() => readStoredAdminSession());
+  const [adminPassword, setAdminPassword] = useState(initialPassword || '');
+  const [authenticated, setAuthenticated] = useState(!!initialPassword);
   const [authError, setAuthError]         = useState('');
-  const [activeTab, setActiveTab]         = useState('menu'); // menu | orders | kitchen
+  const [activeTab, setActiveTab]         = useState(() => {
+    try {
+      return sessionStorage.getItem('jts_admin_tab') || 'menu';
+    } catch {
+      return 'menu';
+    }
+  }); // menu | orders | kitchen
   const [currentMenu, setCurrentMenu]     = useState([]);
   const [currentMetadata, setCurrentMetadata] = useState({});
 
@@ -5447,10 +6805,48 @@ export default function AdminPage() {
     document.title = 'JTS Admin';
   }, []);
 
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('jts_admin_tab', activeTab);
+    } catch { /* ignore */ }
+  }, [activeTab]);
+
+  // Verify restored session & hydrate menu/metadata on initial load
+  useEffect(() => {
+    if (!initialPassword) return;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        await getAdminOrders({}, initialPassword);
+        if (cancelled) return;
+        saveStoredAdminSession(initialPassword);
+        try {
+          const menuRes = await fetch('/api/menu');
+          const menuData = await menuRes.json();
+          if (!cancelled) {
+            setCurrentMenu(menuData.menu || []);
+            setCurrentMetadata(menuData.metadata || {});
+          }
+        } catch { /* ignore */ }
+      } catch (err) {
+        if (!cancelled && err.response?.status === 401) {
+          clearStoredAdminSession();
+          setAdminPassword('');
+          setAuthenticated(false);
+          setAuthError('Session expired or password changed. Please sign in again.');
+        }
+      }
+    })();
+
+    return () => { cancelled = true; };
+  }, [initialPassword]);
+
   const handleLogin = async (pass) => {
     setAuthError('');
     try {
       await getAdminOrders({}, pass);
+      saveStoredAdminSession(pass);
       setAdminPassword(pass);
       setAuthenticated(true);
       // Also fetch current menu
@@ -5469,14 +6865,26 @@ export default function AdminPage() {
     }
   };
 
+  const handleLogout = () => {
+    clearStoredAdminSession();
+    setAdminPassword('');
+    setAuthenticated(false);
+    setAuthError('');
+  };
+
+  const selectTab = (tab) => {
+    setActiveTab(tab);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   if (!authenticated) {
     return <LoginScreen onLogin={handleLogin} authError={authError} />;
   }
 
   return (
     <div className="min-h-screen bg-gray-50 pb-10">
-      {/* Header */}
-      <header className="sticky top-0 z-40 bg-white shadow-sm">
+      {/* Frozen Top Panel (Header + Tabs) */}
+      <header className="sticky top-0 z-40 bg-white shadow-sm border-b border-gray-100">
         <div className="max-w-2xl mx-auto px-4 py-3 flex items-center gap-3">
           <JtsLogo className="w-9 h-9 flex-shrink-0" />
           <div className="flex-1">
@@ -5485,21 +6893,28 @@ export default function AdminPage() {
             </h1>
             <p className="text-xs text-gray-500">Jain Tiffin Service</p>
           </div>
+          <button
+            onClick={handleLogout}
+            className="text-xs font-semibold text-gray-500 hover:text-jts-red px-2.5 py-1.5 rounded-lg hover:bg-red-50 transition print:hidden"
+            title="Sign out from this device"
+          >
+            Logout
+          </button>
+        </div>
+
+        {/* Tabs */}
+        <div className="max-w-2xl mx-auto px-4 pb-2.5 print:hidden">
+          <div className="flex gap-1 bg-gray-100 rounded-xl p-1 overflow-x-auto hide-scrollbar">
+            <TabBtn active={activeTab === 'menu'}      onClick={() => selectTab('menu')}>🍽️ Menu</TabBtn>
+            <TabBtn active={activeTab === 'orders'}    onClick={() => selectTab('orders')}>📋 Orders</TabBtn>
+            <TabBtn active={activeTab === 'kitchen'}   onClick={() => selectTab('kitchen')}>👨‍🍳 Kitchen</TabBtn>
+            <TabBtn active={activeTab === 'billing'}   onClick={() => selectTab('billing')}>💰 Billing</TabBtn>
+            <TabBtn active={activeTab === 'customers'} onClick={() => selectTab('customers')}>👥 Customers</TabBtn>
+            <TabBtn active={activeTab === 'bulk'}      onClick={() => selectTab('bulk')}>🍲 Bulk Food</TabBtn>
+            <TabBtn active={activeTab === 'settings'}  onClick={() => selectTab('settings')}>⚙️ Settings</TabBtn>
+          </div>
         </div>
       </header>
-
-      {/* Tabs */}
-      <div className="max-w-2xl mx-auto px-4 pt-4 pb-2">
-        <div className="flex gap-1 bg-gray-100 rounded-xl p-1 overflow-x-auto hide-scrollbar">
-          <TabBtn active={activeTab === 'menu'}    onClick={() => setActiveTab('menu')}>🍽️ Menu</TabBtn>
-          <TabBtn active={activeTab === 'orders'}  onClick={() => setActiveTab('orders')}>📋 Orders</TabBtn>
-          <TabBtn active={activeTab === 'kitchen'} onClick={() => setActiveTab('kitchen')}>👨‍🍳 Kitchen</TabBtn>
-          <TabBtn active={activeTab === 'billing'} onClick={() => setActiveTab('billing')}>💰 Billing</TabBtn>
-          <TabBtn active={activeTab === 'customers'} onClick={() => setActiveTab('customers')}>👥 Customers</TabBtn>
-          <TabBtn active={activeTab === 'bulk'}    onClick={() => setActiveTab('bulk')}>🍲 Bulk Food</TabBtn>
-          <TabBtn active={activeTab === 'settings'} onClick={() => setActiveTab('settings')}>⚙️ Settings</TabBtn>
-        </div>
-      </div>
 
       {/* Tab content */}
       <main className="max-w-2xl mx-auto px-4 py-3">
