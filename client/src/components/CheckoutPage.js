@@ -167,7 +167,7 @@ export default function CheckoutPage() {
     if (profile.pincode) computeZone(profile.pincode);
   };
 
-  const performLookup = async (val, targetDateString) => {
+  const performLookup = async (val, targetDateString, preferredOrder = null) => {
     const dStr = targetDateString !== undefined ? targetDateString : deliveryDateStr;
     if (/^[6-9]\d{9}$/.test(val)) {
       setLookupState('loading');
@@ -176,7 +176,45 @@ export default function CheckoutPage() {
         const profiles = res.data.profiles || [];
         setSavedProfiles(profiles);
         setExistingOrders(res.data.existingOrders || []);
-        if (profiles.length > 0) {
+        if (preferredOrder) {
+          const norm = (s) => String(s || '').trim().toLowerCase();
+          const prefAddr = norm(preferredOrder.address);
+          let matchIdx = -1;
+          if (profiles.length > 0) {
+            matchIdx = profiles.findIndex(p => {
+              if (preferredOrder.wingFlat && preferredOrder.pincode) {
+                return norm(p.wingFlat) === norm(preferredOrder.wingFlat) &&
+                       norm(p.building) === norm(preferredOrder.building) &&
+                       norm(p.pincode) === norm(preferredOrder.pincode);
+              }
+              if (prefAddr) {
+                const pAddr = norm([p.wingFlat, p.building, p.street, p.landmark, p.locality].filter(Boolean).join(', '));
+                return pAddr && (prefAddr.includes(norm(p.wingFlat)) && prefAddr.includes(norm(p.building)));
+              }
+              return false;
+            });
+          }
+
+          if (matchIdx >= 0) {
+            setSelectedProfile(matchIdx);
+            applyProfile({
+              ...profiles[matchIdx],
+              instructions: preferredOrder.instructions || profiles[matchIdx].instructions || ''
+            });
+          } else if (preferredOrder.wingFlat && preferredOrder.building && preferredOrder.pincode) {
+            setSelectedProfile(-1);
+            applyProfile(preferredOrder);
+          } else if (profiles.length > 0) {
+            setSelectedProfile(0);
+            applyProfile({
+              ...profiles[0],
+              instructions: preferredOrder.instructions || profiles[0].instructions || ''
+            });
+          } else {
+            setSelectedProfile(-1);
+            applyProfile(preferredOrder);
+          }
+        } else if (profiles.length > 0) {
           setSelectedProfile(0);
           applyProfile(profiles[0]);
         } else {
@@ -187,8 +225,12 @@ export default function CheckoutPage() {
       } catch {
         setSavedProfiles([]);
         setSelectedProfile(-1);
-        setForm(EMPTY_FORM);
-        setZone(null);
+        if (preferredOrder) {
+          applyProfile(preferredOrder);
+        } else {
+          setForm(EMPTY_FORM);
+          setZone(null);
+        }
         setExistingOrders([]);
       } finally {
         setLookupState('done');
@@ -216,13 +258,20 @@ export default function CheckoutPage() {
           performLookup(profile.phone, deliveryDateStr);
         }
       } else if (editOrder) {
-        // Pre-fill from editOrder if we are editing
-        setPhone(editOrder.phone || '');
+        // Pre-fill from editOrder and automatically trigger customer/address lookup
+        const editPhone = (editOrder.phone || '').replace(/\D/g, '').slice(0, 10);
+        setPhone(editPhone);
         applyProfile(editOrder);
+        if (/^[6-9]\d{9}$/.test(editPhone)) {
+          performLookup(editPhone, editOrder.date || deliveryDateStr, editOrder);
+        } else {
+          setLookupState('done');
+          setSelectedProfile(-1);
+        }
       }
     } catch (err) {}
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deliveryDateStr]);
+  }, [deliveryDateStr, editOrder]);
 
   // Submission
   const [submitting, setSubmitting]   = useState(false);
