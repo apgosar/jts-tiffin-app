@@ -12,7 +12,15 @@ describe('Outside Borivali Blocking (Dabbawala Mama Holiday)', () => {
     street: 'Test Street'
   };
 
-  const testBlockedDate = '25/12/2026';
+  const formatDDMMYYYY = (offsetDays) => {
+    const d = new Date();
+    d.setDate(d.getDate() + offsetDays);
+    return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+  };
+
+  const testPriorDate = formatDDMMYYYY(6);
+  const testBlockedDate = formatDDMMYYYY(7);
+  const testNonBlockedDate = formatDDMMYYYY(8);
 
   beforeAll(async () => {
     // Configure metadata with liveMenuDate and outsideBlockedDate
@@ -64,7 +72,7 @@ describe('Outside Borivali Blocking (Dabbawala Mama Holiday)', () => {
     });
 
     it('should report outsideBlocked=false for outside pincode on a non-blocked date', async () => {
-      const res = await request(app).get('/api/check-pincode?pincode=400001&date=01/01/2027');
+      const res = await request(app).get(`/api/check-pincode?pincode=400001&date=${encodeURIComponent(testNonBlockedDate)}`);
       expect(res.statusCode).toBe(200);
       expect(res.body.zone).toBe('outside');
       expect(res.body.outsideBlocked).toBe(false);
@@ -102,14 +110,14 @@ describe('Outside Borivali Blocking (Dabbawala Mama Holiday)', () => {
         customer: { ...baseCustomer, pincode: '400001' },
         items: [{ name: 'Full Lunch', quantity: 1, price: 220 }],
         deliveryDates: [
-          { dateStr: '24/12/2026', skipLunch: false, skipChoviar: false },
+          { dateStr: testPriorDate, skipLunch: false, skipChoviar: false },
           { dateStr: testBlockedDate, skipLunch: false, skipChoviar: false }
         ]
       };
 
       const res = await request(app).post('/api/orders/recurring').send(payload);
       expect(res.statusCode).toBe(400);
-      expect(res.body.error).toContain('Outside Borivali orders are closed on 25/12/2026 because of Dabbawala Mama Holiday');
+      expect(res.body.error).toContain(`Outside Borivali orders are closed on ${testBlockedDate} because of Dabbawala Mama Holiday`);
     });
 
     it('should allow recurring Borivali order even if blocked date is included', async () => {
