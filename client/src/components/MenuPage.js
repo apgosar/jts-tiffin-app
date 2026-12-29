@@ -244,7 +244,7 @@ const VariantItem = ({ title, subtitle, namePrefix, halfPrice, fullPrice, cart, 
 
 const RotiItem = ({ metadata, cart, updateQuantity }) => {
   const breadType = metadata?.breadType || 'Roti';
-  const name = `Extra ${breadType}`;
+  const name = breadType;
   const getBreadPrice = (type) => {
     const t = (type || '').toLowerCase();
     if (t === 'puri') return Number(metadata?.puriPrice) || 5;

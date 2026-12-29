@@ -134,7 +134,7 @@ export default function RecurringPage() {
         landmark: p.landmark || '',
         locality: p.locality || '',
         pincode: p.pincode || '',
-        instructions: p.instructions || ''
+        instructions: ''
       }));
     } else {
       setForm(f => ({
@@ -249,7 +249,7 @@ export default function RecurringPage() {
     }
     
     if (selectedItems.extraRoti > 0) {
-      items.push({ name: 'Extra Roti', quantity: selectedItems.extraRoti });
+      items.push({ name: 'Roti', quantity: selectedItems.extraRoti });
     }
 
     try {
@@ -463,7 +463,7 @@ export default function RecurringPage() {
                     </div>
                     <div className="mt-3">
                       <label className="block text-xs font-bold text-gray-500 mb-1">Special Instructions (Optional)</label>
-                      <textarea value={form.instructions} onChange={handleFormChange('instructions')} placeholder="e.g. Less spicy, keep at security..." rows="2" className="w-full px-3 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-jts-red focus:outline-none text-sm" />
+                      <textarea value={form.instructions} onChange={handleFormChange('instructions')} placeholder="e.g. Hand over to Security" rows="2" className="w-full px-3 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-jts-red focus:outline-none text-sm" />
                     </div>
                   </div>
                 </>
@@ -573,7 +573,7 @@ export default function RecurringPage() {
                 <div className="p-2">
                   <div className="p-3 rounded-xl flex items-center justify-between border border-transparent">
                     <div>
-                      <p className="font-bold text-gray-800">Extra Roti</p>
+                      <p className="font-bold text-gray-800">Roti</p>
                       <p className="text-xs text-gray-500 mt-0.5">Additional roti added to each day's meal</p>
                     </div>
                     <div className="flex items-center gap-3">
@@ -637,7 +637,7 @@ export default function RecurringPage() {
                   )}
                   {selectedItems.extraRoti > 0 && (
                     <li className="text-sm font-bold text-gray-800 flex justify-between">
-                      <span>• Extra Roti × {selectedItems.extraRoti}</span>
+                      <span>• Roti × {selectedItems.extraRoti}</span>
                       <span className="text-gray-500">{deliveryDates.length} days</span>
                     </li>
                   )}

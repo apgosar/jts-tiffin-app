@@ -151,7 +151,7 @@ export default function CheckoutPage() {
     }
   };
 
-  const applyProfile = (profile) => {
+  const applyProfile = (profile, preserveInstructions = false) => {
     if (!profile) return;
     setForm(prev => ({
       ...prev,
@@ -162,7 +162,7 @@ export default function CheckoutPage() {
       landmark: profile.landmark || '',
       locality: profile.locality || '',
       pincode:  profile.pincode || '',
-      instructions: profile.instructions || '',
+      instructions: preserveInstructions ? (profile.instructions || '') : '',
     }));
     if (profile.pincode) computeZone(profile.pincode);
   };
@@ -199,20 +199,20 @@ export default function CheckoutPage() {
             setSelectedProfile(matchIdx);
             applyProfile({
               ...profiles[matchIdx],
-              instructions: preferredOrder.instructions || profiles[matchIdx].instructions || ''
-            });
+              instructions: preferredOrder.instructions || ''
+            }, true);
           } else if (preferredOrder.wingFlat && preferredOrder.building && preferredOrder.pincode) {
             setSelectedProfile(-1);
-            applyProfile(preferredOrder);
+            applyProfile(preferredOrder, true);
           } else if (profiles.length > 0) {
             setSelectedProfile(0);
             applyProfile({
               ...profiles[0],
-              instructions: preferredOrder.instructions || profiles[0].instructions || ''
-            });
+              instructions: preferredOrder.instructions || ''
+            }, true);
           } else {
             setSelectedProfile(-1);
-            applyProfile(preferredOrder);
+            applyProfile(preferredOrder, true);
           }
         } else if (profiles.length > 0) {
           setSelectedProfile(0);
@@ -845,7 +845,7 @@ export default function CheckoutPage() {
                       id="instructions" 
                       value={form.instructions} 
                       onChange={handleFormChange('instructions')} 
-                      placeholder="e.g. Less spicy, keep at security..." 
+                      placeholder="e.g. Hand over to Security" 
                       className="w-full px-3 py-3 border border-gray-200 rounded-xl text-sm text-gray-800 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-jts-red focus:border-transparent transition"
                       rows="2"
                     />
@@ -867,7 +867,7 @@ export default function CheckoutPage() {
                 id="instructions" 
                 value={form.instructions} 
                 onChange={handleFormChange('instructions')} 
-                placeholder="e.g. Less spicy, keep at security..." 
+                placeholder="e.g. Hand over to Security" 
                 className="w-full px-3 py-3 border border-gray-200 rounded-xl text-sm text-gray-800 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-jts-red focus:border-transparent transition"
                 rows="2"
               />

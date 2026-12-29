@@ -236,11 +236,11 @@ export default function MyOrdersPage() {
       items.push({ name: 'Choviar', quantity: 1 });
     }
     if (editingOrder.extraRoti > 0) {
-      items.push({ name: 'Extra Roti', quantity: editingOrder.extraRoti });
+      items.push({ name: 'Roti', quantity: editingOrder.extraRoti });
     }
 
     if (items.length === 0) {
-      setModalError(!isChoviarOrder ? 'Please select a lunch option or extra roti' : 'Please select at least one item');
+      setModalError(!isChoviarOrder ? 'Please select a lunch option or roti' : 'Please select at least one item');
       setModalLoading(false);
       return;
     }
@@ -1013,7 +1013,7 @@ export default function MyOrdersPage() {
                   <p className="text-xs text-gray-500 font-bold uppercase tracking-wider mb-2">Add-ons</p>
                   <div className="flex items-center justify-between p-3.5 border border-gray-200 rounded-xl bg-white">
                     <div>
-                      <span className="font-bold text-gray-800 text-sm">Extra Roti</span>
+                      <span className="font-bold text-gray-800 text-sm">Roti</span>
                       <p className="text-xs text-gray-400">Additional rotis with order</p>
                     </div>
                     <div className="flex items-center gap-3">
