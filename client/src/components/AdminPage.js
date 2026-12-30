@@ -3166,17 +3166,91 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
       }
     });
 
-    const allRows = [headers, ...dataRows, totalRow];
+    const formattedDate = convertDate(kitchenDate) || '';
+    const menuParts = [
+      breadType,
+      sabjiName && `Sabji: ${sabjiName}`,
+      dalName && `Dal: ${dalName}`,
+      riceName && `Rice: ${riceName}`,
+      sweetName && `Sweet: ${sweetName}`,
+      farsanName && `Farsan: ${farsanName}`
+    ].filter(Boolean);
+
+    const titleRow = ['Jain Tiffin Services — Kitchen Packing List'];
+    const metaRow = [`Date: ${formattedDate}  |  Meal: Lunch  |  Total Orders: ${summary.orderCount}`];
+    const headerBlock = menuParts.length > 0
+      ? [titleRow, metaRow, [`Menu: ${menuParts.join(' | ')}`], []]
+      : [titleRow, metaRow, []];
+
+    const tableRows = [headers, ...dataRows, headers, totalRow];
+    const allRows = [...headerBlock, ...tableRows];
     const ws = XLSX.utils.aoa_to_sheet(allRows);
+    const lastCol = Math.max(0, cols.length - 1);
+    ws['!merges'] = headerBlock
+      .map((_, rIdx) => (rIdx < headerBlock.length - 1 ? { s: { r: rIdx, c: 0 }, e: { r: rIdx, c: lastCol } } : null))
+      .filter(Boolean);
     ws['!cols'] = cols.map((c, colIdx) => {
-      const maxLen = allRows.reduce((max, row) => Math.max(max, String(row[colIdx] ?? '').length), c.label.length);
+      const maxLen = tableRows.reduce((max, row) => Math.max(max, String(row[colIdx] ?? '').length), c.label.length);
       return { wch: Math.max(5, maxLen + 2) };
     });
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Kitchen Lunch');
-    const safeDate = (convertDate(kitchenDate) || 'lunch').replace(/\//g, '-');
+    const safeDate = (formattedDate || 'lunch').replace(/\//g, '-');
     XLSX.writeFile(wb, `JTS_Kitchen_Lunch_${safeDate}.xlsx`);
+  };
+
+  const handleDownloadChoviarXls = () => {
+    if (!sortedChoviarOrders || sortedChoviarOrders.length === 0) {
+      alert('No choviar orders to export for this date.');
+      return;
+    }
+
+    const cols = [
+      { key: 'sr', label: 'SR' },
+      { key: 'name', label: 'Name' },
+      { key: 'locality', label: 'Locality' },
+      ...choviarItemNames.map(item => ({ key: item, label: item }))
+    ];
+
+    const headers = cols.map(c => c.label);
+    const dataRows = sortedChoviarOrders.map(order => cols.map(c => {
+      if (c.key === 'sr') return order.serialNumber || '';
+      if (c.key === 'name') return order.name || '';
+      if (c.key === 'locality') return order.locality || '';
+      return order[c.key] || '';
+    }));
+
+    const totalRow = cols.map(c => {
+      if (c.key === 'sr') return 'TOTAL';
+      if (c.key === 'name') return `${summary.choviarOrderCount} orders`;
+      if (c.key === 'locality') return '';
+      return summary.choviarGrandTotals?.[c.key] || 0;
+    });
+
+    const formattedDate = convertDate(kitchenDate) || '';
+    const titleRow = ['Jain Tiffin Services — Kitchen Packing List'];
+    const metaRow = [`Date: ${formattedDate}  |  Meal: Choviar  |  Total Orders: ${summary.choviarOrderCount}`];
+    const headerBlock = choviarItemNames.length > 0
+      ? [titleRow, metaRow, [`Menu: ${choviarItemNames.join(', ')}`], []]
+      : [titleRow, metaRow, []];
+
+    const tableRows = [headers, ...dataRows, headers, totalRow];
+    const allRows = [...headerBlock, ...tableRows];
+    const ws = XLSX.utils.aoa_to_sheet(allRows);
+    const lastCol = Math.max(0, cols.length - 1);
+    ws['!merges'] = headerBlock
+      .map((_, rIdx) => (rIdx < headerBlock.length - 1 ? { s: { r: rIdx, c: 0 }, e: { r: rIdx, c: lastCol } } : null))
+      .filter(Boolean);
+    ws['!cols'] = cols.map((c, colIdx) => {
+      const maxLen = tableRows.reduce((max, row) => Math.max(max, String(row[colIdx] ?? '').length), c.label.length);
+      return { wch: Math.max(5, maxLen + 2) };
+    });
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Kitchen Choviar');
+    const safeDate = (formattedDate || 'choviar').replace(/\//g, '-');
+    XLSX.writeFile(wb, `JTS_Kitchen_Choviar_${safeDate}.xlsx`);
   };
 
   return (
@@ -3206,10 +3280,22 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
       {summary && (
         <>
           <div className="bg-white rounded-xl border border-gray-100 p-4 print:p-0 print:border-0 print:rounded-none">
-            <div className="flex items-center justify-between mb-4 print:mb-1.5">
-              <h3 className="font-bold text-gray-800 text-sm print:text-xs">
-                🍱 {convertDate(kitchenDate)} {printMode === 'lunch' ? `— Lunch (${summary.orderCount})` : printMode === 'choviar' ? `— Choviar (${summary.choviarOrderCount})` : printMode === 'outside' ? `— Outside Lunch (${outsideLunchOrders.length})` : ''}
-              </h3>
+            <div className="flex items-center justify-between mb-4 print:mb-2">
+              <div className="flex flex-col gap-0.5">
+                <h3 className="font-bold text-gray-800 text-sm print:text-sm">
+                  🍱 {convertDate(kitchenDate)} {printMode === 'lunch' ? `— Lunch (${summary.orderCount})` : printMode === 'choviar' ? `— Choviar (${summary.choviarOrderCount})` : printMode === 'outside' ? `— Outside Lunch (${outsideLunchOrders.length})` : ''}
+                </h3>
+                {printMode === 'lunch' && (
+                  <p className="hidden print:block text-[11px] font-semibold text-gray-700">
+                    {[breadType, sabjiName && `Sabji: ${sabjiName}`, dalName && `Dal: ${dalName}`, riceName && `Rice: ${riceName}`, sweetName && `Sweet: ${sweetName}`, farsanName && `Farsan: ${farsanName}`].filter(Boolean).join(' • ')}
+                  </p>
+                )}
+                {printMode === 'choviar' && choviarItemNames.length > 0 && (
+                  <p className="hidden print:block text-[11px] font-semibold text-gray-700">
+                    {choviarItemNames.join(' • ')}
+                  </p>
+                )}
+              </div>
               <div className="flex items-center gap-2 flex-wrap print:hidden">
                 {summary.orderCount > 0 && (
                   <>
@@ -3237,12 +3323,21 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                   </button>
                 )}
                 {summary.choviarOrderCount > 0 && (
-                  <button
-                    onClick={() => setPrintMode('choviar')}
-                    className="bg-orange-100 hover:bg-orange-200 text-orange-800 text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition"
-                  >
-                    🖨️ Print Choviar
-                  </button>
+                  <>
+                    <button
+                      onClick={() => setPrintMode('choviar')}
+                      className="bg-orange-100 hover:bg-orange-200 text-orange-800 text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition"
+                    >
+                      🖨️ Print Choviar
+                    </button>
+                    <button
+                      onClick={handleDownloadChoviarXls}
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition shadow-sm"
+                      title="Download Choviar Kitchen sheet as Excel (.xlsx)"
+                    >
+                      📊 Download Choviar XLS
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -3527,7 +3622,7 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                     </div>
 
                     <div className="w-full overflow-x-auto">
-                      <table className="w-full text-left text-xs leading-tight">
+                      <table className="w-full text-left text-xs leading-tight kitchen-outside-print-table">
                         <thead>
                           <tr className="bg-gray-100 text-gray-700 text-[10px] uppercase tracking-tighter">
                             <th className="py-2 px-2 rounded-l font-bold">SR NO</th>
@@ -3544,7 +3639,7 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                               <td className="py-2.5 px-2 font-semibold text-gray-900">
                                 {order.phone || '-'}
                               </td>
-                              <td className="py-2.5 px-2 text-gray-800 leading-snug whitespace-normal">
+                              <td className="py-2.5 px-2 text-gray-800 leading-snug whitespace-normal col-address">
                                 {order.address || order.locality || '-'}
                               </td>
                             </tr>
@@ -3588,6 +3683,13 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                           className="print:hidden bg-orange-100 hover:bg-orange-200 text-orange-800 text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition"
                         >
                           🖨️ Print Choviar
+                        </button>
+                        <button
+                          onClick={handleDownloadChoviarXls}
+                          className="print:hidden bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-1.5 px-3 rounded-lg flex items-center gap-1 transition shadow-sm"
+                          title="Download Choviar Kitchen sheet as Excel (.xlsx)"
+                        >
+                          📊 Download XLS
                         </button>
                         <button
                           onClick={() => toggleSection('choviar')}
@@ -3650,13 +3752,13 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
 
                     {/* Choviar Orders Table */}
                     {sortedChoviarOrders.length > 0 && (
-                      <div className="w-full overflow-x-auto">
-                        <table className="w-full text-left text-xs leading-tight">
+                      <div className="w-full overflow-x-auto print:w-auto print:overflow-visible">
+                        <table className="w-full text-left text-xs leading-tight print:w-auto kitchen-choviar-print-table">
                           <thead>
                             <tr className="bg-orange-50/50 text-gray-600 text-[9px] uppercase tracking-tighter">
-                              <th className="py-1.5 px-1 rounded-l-lg font-bold">SR NO</th>
-                              <th className="py-1.5 px-1 font-bold">Name</th>
-                              <th className="py-1.5 px-1 font-bold">Locality</th>
+                              <th className="py-1.5 px-1 rounded-l-lg font-bold text-center col-sr">SR</th>
+                              <th className="py-1.5 px-1 font-bold col-name">Name</th>
+                              <th className="py-1.5 px-1 font-bold col-locality">Locality</th>
                               {choviarItemNames.map(item => (
                                 <th key={item} className="py-1.5 px-1 text-center font-bold">{item}</th>
                               ))}
@@ -3665,11 +3767,11 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                           <tbody className="divide-y divide-gray-100">
                             {sortedChoviarOrders.map((order, i) => (
                               <tr key={order.orderId || i} className={`hover:bg-gray-50 transition ${order.zone === 'outside' ? 'bg-orange-50/50' : ''}`}>
-                                <td className="py-2 px-1 font-bold text-gray-800">#{order.serialNumber || '-'}</td>
-                                <td className="py-2 px-1 text-gray-800 font-bold whitespace-normal min-w-[100px] leading-snug">
+                                <td className="py-2 px-1 font-bold text-gray-800 text-center col-sr">{order.serialNumber || '-'}</td>
+                                <td className="py-2 px-1 text-gray-800 font-bold whitespace-normal min-w-[100px] leading-snug print:min-w-0 col-name">
                                   {order.name}
                                 </td>
-                                <td className="py-2 px-1 text-gray-600 text-[10px] whitespace-normal min-w-[80px] leading-snug">{order.locality || '-'}</td>
+                                <td className="py-2 px-1 text-gray-600 text-[10px] whitespace-normal min-w-[80px] leading-snug print:min-w-0 col-locality">{order.locality || '-'}</td>
                                 {choviarItemNames.map(item => (
                                   <td key={item} className="py-2 px-1 text-center text-gray-800 font-bold">{order[item] || '-'}</td>
                                 ))}
@@ -3678,9 +3780,9 @@ function KitchenTab({ password, currentMetadata, currentMenu }) {
                           </tbody>
                           <tfoot>
                             <tr className="bg-orange-50 text-gray-600 text-[9px] uppercase tracking-tighter border-t-2 border-orange-300">
-                              <th className="py-1.5 px-1 rounded-l-lg font-bold">SR NO</th>
-                              <th className="py-1.5 px-1 font-bold">Name</th>
-                              <th className="py-1.5 px-1 font-bold">Locality</th>
+                              <th className="py-1.5 px-1 rounded-l-lg font-bold text-center col-sr">SR</th>
+                              <th className="py-1.5 px-1 font-bold col-name">Name</th>
+                              <th className="py-1.5 px-1 font-bold col-locality">Locality</th>
                               {choviarItemNames.map(item => (
                                 <th key={item} className="py-1.5 px-1 text-center font-bold">{item}</th>
                               ))}
